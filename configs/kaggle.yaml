@@ -1,0 +1,35 @@
+# P100-sized preset for the first real Kaggle GPU run.
+# Rationale: full.yaml uses patch_size 4 (256 tokens) => the block-causal world model attends over
+# max_context*(256+1) ~= 4100 tokens, which is too heavy/slow for a single P100. patch_size 8
+# (64 tokens) keeps the WM sequence ~= 780 tokens: fits 16GB and trains in hours, not days.
+device: auto
+
+grid:
+  patch_size: 8          # 8x8 = 64 tokens
+
+encoder: {dim: 384, depth: 8, heads: 6}
+predictor: {dim: 256, depth: 6, heads: 4}
+# max_context 8 => WM block-causal seq ~= 8*(64+1) = 520 tokens (P100 has no flash-attn, so
+# attention memory is ~O(seq^2); 520 fits 16GB at batch 16; 780@48 OOM'd).
+world_model: {dim: 384, depth: 8, heads: 6, max_context: 8, rollout_steps: 2, use_decoder: true}
+
+train:
+  batch_size: 16
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_steps: 1000
+  ema_base: 0.998
+  ema_final: 1.0
+  jepa_loss: l1
+  vicreg_var_weight: 0.0   # raise if RankMe/feature_std (W&B) show collapse — validation hinted at it
+  vicreg_cov_weight: 0.0
+  log_every: 50
+  eval_every: 2000
+
+plan:
+  horizon: 5
+  cem_population: 64
+  cem_elites: 8
+  cem_iters: 4
+  mcts_simulations: 50
+  click_grid: 4

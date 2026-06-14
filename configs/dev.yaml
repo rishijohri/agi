@@ -1,0 +1,24 @@
+# Tiny preset for fast iteration on Apple M3 (MPS) / CPU. Mirrors config.dev_config().
+device: auto
+
+grid:
+  patch_size: 8          # 8x8 = 64 tokens (cheap)
+
+encoder: {dim: 128, depth: 3, heads: 4}
+predictor: {dim: 128, depth: 3, heads: 4}
+world_model: {dim: 128, depth: 3, heads: 4, max_context: 8, rollout_steps: 2, use_decoder: true}
+
+train:
+  batch_size: 16
+  max_steps: 1000
+  lr: 0.001
+  ema_base: 0.998
+  ema_final: 1.0
+  jepa_loss: l1
+  log_every: 50
+
+plan:
+  horizon: 3
+  cem_population: 16
+  cem_elites: 4
+  cem_iters: 4

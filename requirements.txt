@@ -1,0 +1,14 @@
+# Core (device-agnostic: works on CUDA / Apple MPS / CPU)
+torch>=2.2
+numpy>=1.26
+# ARC-AGI-3 SDK + agent harness (verify exact package name on PyPI before pinning)
+# arc-agi>=0.9        # uncomment once confirmed; see env/arc_env.py for the adapter
+# Config / logging
+pyyaml>=6.0
+tqdm>=4.66
+# Metrics / analysis
+scikit-learn>=1.4    # linear probe, kNN
+# Experiment tracking (optional; code degrades gracefully if absent)
+# wandb>=0.16
+# Dev
+pytest>=8.0

@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "arcjepa"
+version = "0.0.1"
+description = "JEPA-based latent world-model agent for ARC-AGI-3 (ARC Prize 2026)"
+readme = "README.md"
+requires-python = ">=3.10"
+# License must be CC0 / MIT-0 to be prize-eligible (open-source required). Confirm on Kaggle rules.
+license = { text = "MIT-0" }
+dependencies = [
+    "torch>=2.2",
+    "numpy>=1.26",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+    "scikit-learn>=1.4",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+kaggle = ["kaggle>=1.6", "wandb>=0.16"]   # headless Kaggle launch + live W&B dashboards
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

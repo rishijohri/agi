@@ -1,0 +1,26 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "WebFetch(domain:arcprize.org)",
+      "WebFetch(domain:www.kaggle.com)",
+      "WebFetch(domain:github.com)",
+      "WebFetch(domain:arxiv.org)",
+      "WebFetch(domain:docs.arcprize.org)",
+      "WebFetch(domain:www.semanticscholar.org)",
+      "WebFetch(domain:ekinakyurek.github.io)",
+      "WebFetch(domain:ai.meta.com)",
+      "WebFetch(domain:www.emergentmind.com)",
+      "Bash(brew install *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "WebFetch(domain:www.datacamp.com)",
+      "WebFetch(domain:vitalab.github.io)",
+      "WebFetch(domain:openaccess.thecvf.com)",
+      "WebFetch(domain:ar5iv.labs.arxiv.org)",
+      "WebFetch(domain:openreview.net)",
+      "Bash(python3 -c \"import torch, numpy, sklearn, yaml; print\\('torch', torch.__version__, '| numpy', numpy.__version__, '| sklearn ok | yaml ok'\\); print\\('mps', torch.backends.mps.is_available\\(\\)\\)\")",
+      "Bash(python3 -m compileall -q src scripts tests notebooks)",
+      "Bash(echo \"EXIT: $?\")"
+    ]
+  }
+}

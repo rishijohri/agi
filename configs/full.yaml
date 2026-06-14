@@ -1,0 +1,29 @@
+# Real-run preset for cloud / Kaggle GPU pretraining. Mirrors config.full_config().
+device: auto
+
+grid:
+  patch_size: 4          # 16x16 = 256 tokens (finer object granularity)
+
+encoder: {dim: 512, depth: 12, heads: 8}
+predictor: {dim: 384, depth: 6, heads: 6}
+world_model: {dim: 512, depth: 12, heads: 8, max_context: 16, rollout_steps: 2, use_decoder: true}
+
+train:
+  batch_size: 256
+  max_steps: 200000
+  lr: 0.001
+  weight_decay: 0.05
+  warmup_steps: 2000
+  ema_base: 0.998
+  ema_final: 1.0
+  jepa_loss: l1
+  vicreg_var_weight: 0.0   # raise if collapse monitors (RankMe/feature_std) fire
+  vicreg_cov_weight: 0.0
+  log_every: 100
+  eval_every: 2000
+
+plan:
+  horizon: 5
+  cem_population: 64
+  cem_elites: 8
+  cem_iters: 4

@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.env
+
+# Data / checkpoints / logs (large; keep out of git)
+data/
+runs/
+checkpoints/
+*.ckpt
+*.pt
+*.npz
+wandb/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+.ipynb_checkpoints/
