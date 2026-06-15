@@ -2,8 +2,9 @@
 
     python scripts/train_world_model.py --config configs/dev.yaml [--jepa-ckpt checkpoints/jepa.pt]
 
-Warm-starts from a JEPA checkpoint if provided; otherwise trains from scratch. With no real
-data, uses the synthetic-sequence fallback.
+Warm-starts from a JEPA checkpoint if provided; otherwise trains from scratch. Pass --data
+(real + procedural trajectories); with no --data you must pass --allow-synthetic for a no-data
+sanity check (random sequences have no dynamics — NOT real training), else this errors out.
 """
 from __future__ import annotations
 
@@ -22,7 +23,9 @@ from arcjepa.utils import get_device
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None)
-    ap.add_argument("--data", default=None, help="replay buffer .pt (else synthetic-sequence fallback)")
+    ap.add_argument("--data", default=None, help="replay buffer .pt (real + procedural trajectories)")
+    ap.add_argument("--allow-synthetic", action="store_true",
+                    help="no-data sanity check on random sequences (NOT real training)")
     ap.add_argument("--jepa-ckpt", default=None, help="warm-start encoder from JEPA pretraining")
     ap.add_argument("--run-dir", default="runs/wm")
     args = ap.parse_args()
@@ -40,8 +43,11 @@ def main() -> None:
             buf = pickle.load(f)
         print(f"loaded {len(buf)} transitions from {args.data}")
         sampler = buf.sample_sequences
+    elif args.allow_synthetic:
+        print("⚠️  no --data: SANITY RUN on random sequences (no dynamics) — NOT real training.")
 
-    model = train_world_model(cfg, sampler=sampler, run_dir=args.run_dir, init_model=model)
+    model = train_world_model(cfg, sampler=sampler, run_dir=args.run_dir, init_model=model,
+                              allow_synthetic_fallback=args.allow_synthetic)
 
     import os
     os.makedirs(cfg.train.ckpt_dir, exist_ok=True)

@@ -11,18 +11,21 @@ encoder: {dim: 384, depth: 8, heads: 6}
 predictor: {dim: 256, depth: 6, heads: 4}
 # max_context 8 => WM block-causal seq ~= 8*(64+1) = 520 tokens (P100 has no flash-attn, so
 # attention memory is ~O(seq^2); 520 fits 16GB at batch 16; 780@48 OOM'd).
-world_model: {dim: 384, depth: 8, heads: 6, max_context: 8, rollout_steps: 2, use_decoder: true}
+# WM keeps its own smaller batch (memory); JEPA/AC use train.batch_size (64 fits — only 64 tokens).
+# dropout 0.1 enables MC-dropout disagreement at eval/agent time + light regularization (iter-03b)
+world_model: {dim: 384, depth: 8, heads: 6, max_context: 8, rollout_steps: 2, use_decoder: true, batch_size: 16, dropout: 0.1}
 
 train:
-  batch_size: 16
+  batch_size: 64            # iter-01: was 16 (OOM-forced); JEPA/AC fit 64 -> better gradient signal
   lr: 0.001
   weight_decay: 0.05
-  warmup_steps: 1000
+  weight_decay_final: 0.4   # iter-03b: I-JEPA cosine wd schedule 0.05 -> 0.4
+  warmup_steps: 1000        # iter-01: now followed by cosine decay (training/schedule.py)
   ema_base: 0.998
   ema_final: 1.0
   jepa_loss: l1
-  vicreg_var_weight: 0.0   # raise if RankMe/feature_std (W&B) show collapse — validation hinted at it
-  vicreg_cov_weight: 0.0
+  vicreg_var_weight: 1.0    # iter-01: enabled (modest) to fight under-utilization (RankMe~7, off_diag_cov~26)
+  vicreg_cov_weight: 1.0    # NOT 25 — keep auxiliary so it doesn't fight the JEPA objective
   log_every: 50
   eval_every: 2000
 
@@ -33,3 +36,7 @@ plan:
   cem_iters: 4
   mcts_simulations: 50
   click_grid: 4
+  value_bins: 41            # iter-03b: DreamerV3 two-hot symlog critic for the actor-critic stage
+  disagreement_weight: 0.1  # iter-03b: MC-dropout exploration bonus (used by the agent at eval/submit)
+  goal_weight: 0.5          # iter-03b: self-generated goal proximity
+  coord_refine_iters: 2     # iter-03b: refine MCTS ACTION6 (x,y) with a short local CEM

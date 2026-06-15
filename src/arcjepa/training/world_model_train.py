@@ -16,6 +16,7 @@ from ..models.world_model import WorldModel
 from ..utils import get_device, Logger, save_checkpoint
 from .losses import jepa_loss
 from .ema import update_ema, ema_momentum
+from .schedule import lr_at, apply_lr
 
 
 def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Config,
@@ -51,11 +52,25 @@ def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Con
     # heads on current latent: action-effect + policy prior (behavior-cloning the data policy)
     heads_z = model.heads(model.pool(z))
     eff_at = heads_z["action_effect_logit"].gather(-1, kind.unsqueeze(-1)).squeeze(-1)
-    eff_loss = F.binary_cross_entropy_with_logits(eff_at, batch["changed"])
+    # action-effect is class-imbalanced (most actions don't change the frame, or vice-versa);
+    # weight the positive class by the batch ratio so the head actually learns (GAPS A5).
+    changed = batch["changed"]
+    pos = changed.sum().clamp(min=1.0)
+    pos_weight = ((changed.numel() - pos) / pos).detach()
+    eff_loss = F.binary_cross_entropy_with_logits(eff_at, changed, pos_weight=pos_weight)
     policy_loss = F.cross_entropy(
         heads_z["policy_logits"].reshape(B * T, -1), kind.reshape(B * T))
 
-    total = tf_loss + roll_loss + reward_loss + term_loss + eff_loss + policy_loss
+    # eval-only decoder: DETACHED per-cell cross-entropy. Trains only the decoder (no gradient
+    # into the latent), turning per_cell_exact into a real latent-quality probe (GAPS A4).
+    dec_loss = torch.zeros((), device=grids.device)
+    if cfg.world_model.use_decoder:
+        zc = z.detach().reshape(B * T, z.size(2), z.size(3))
+        cell_logits = model.decode(zc)                              # [B*T,H,W,C]
+        dec_loss = F.cross_entropy(cell_logits.permute(0, 3, 1, 2),
+                                   grids.reshape(B * T, *grids.shape[2:]))
+
+    total = (tf_loss + roll_loss + reward_loss + term_loss + eff_loss + policy_loss + dec_loss)
     optimizer.zero_grad(set_to_none=True)
     total.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
@@ -65,12 +80,14 @@ def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Con
     update_ema(model.encoder, model.target_encoder, m)
     return {"tf_loss": float(tf_loss.detach()), "roll_loss": float(roll_loss.detach()),
             "reward_loss": float(reward_loss.detach()), "term_loss": float(term_loss.detach()),
-            "effect_loss": float(eff_loss.detach()), "policy_loss": float(policy_loss.detach())}
+            "effect_loss": float(eff_loss.detach()), "policy_loss": float(policy_loss.detach()),
+            "decoder_loss": float(dec_loss.detach())}
 
 
 def _synthetic_sequence_batch(cfg: Config, rng: np.random.Generator,
-                              seq_len: int) -> dict[str, torch.Tensor]:
-    B, H, W, C = cfg.train.batch_size, cfg.grid.height, cfg.grid.width, cfg.grid.num_colors
+                              seq_len: int, batch_size: int | None = None) -> dict[str, torch.Tensor]:
+    B = batch_size or cfg.train.batch_size
+    H, W, C = cfg.grid.height, cfg.grid.width, cfg.grid.num_colors
     grids = torch.as_tensor(rng.integers(0, C, size=(B, seq_len, H, W)), dtype=torch.long)
     next_grids = torch.roll(grids, shifts=-1, dims=1)
     A = cfg.action.num_action_types
@@ -83,9 +100,17 @@ def _synthetic_sequence_batch(cfg: Config, rng: np.random.Generator,
 
 def train_world_model(cfg: Config, sampler=None, run_dir: str = "runs/wm",
                       init_model: WorldModel | None = None, ckpt_path: str | None = None,
-                      ckpt_every: int = 0, use_wandb: bool = False) -> WorldModel:
+                      ckpt_every: int = 0, use_wandb: bool = False,
+                      allow_synthetic_fallback: bool = False) -> WorldModel:
     """``sampler`` is a callable(batch_size, seq_len) -> batch dict (e.g. ReplayBuffer.
-    sample_sequences). Falls back to synthetic sequences so the loop runs without data."""
+    sample_sequences). Real training MUST pass a sampler over real/procedural trajectories;
+    the random-sequence fallback (no dynamics) is for CI only and must be opted into."""
+    if sampler is None and not allow_synthetic_fallback:
+        raise RuntimeError(
+            "train_world_model() called with no sampler. The random-sequence fallback has no "
+            "dynamics and would produce a meaningless model. Provide ReplayBuffer.sample_sequences "
+            "(train_all.py) or pass allow_synthetic_fallback=True for a no-data sanity/CI run."
+        )
     device = get_device(cfg.device)
     model = (init_model or WorldModel(cfg)).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr,
@@ -93,10 +118,12 @@ def train_world_model(cfg: Config, sampler=None, run_dir: str = "runs/wm",
     logger = Logger(run_dir, use_wandb=use_wandb, config=cfg.to_dict())
     rng = np.random.default_rng(cfg.train.seed)
     seq_len = cfg.world_model.max_context
+    bs = cfg.world_model.batch_size or cfg.train.batch_size   # WM is memory-heavy -> smaller batch
 
     for step in range(cfg.train.max_steps):
-        batch = (sampler(cfg.train.batch_size, seq_len) if sampler is not None
-                 else _synthetic_sequence_batch(cfg, rng, seq_len))
+        apply_lr(opt, lr_at(step, cfg.train.lr, cfg.train.warmup_steps, cfg.train.max_steps))
+        batch = (sampler(bs, seq_len) if sampler is not None
+                 else _synthetic_sequence_batch(cfg, rng, seq_len, bs))
         batch = {k: v.to(device) for k, v in batch.items()}
         metrics = world_model_step(model, batch, cfg, opt, step)
         if step % cfg.train.log_every == 0:

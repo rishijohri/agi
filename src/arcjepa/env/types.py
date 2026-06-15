@@ -70,3 +70,26 @@ class EpisodeResult:
     solved: bool
     actions_used: int
     transitions: list[Transition] = field(default_factory=list)
+
+
+@dataclass
+class GameResult:
+    """Summary of one full *game* played continuously (real ARC-AGI-3 semantics: RESET once,
+    then play through the levels). ``level_action_marks`` records (levels_completed, cumulative
+    actions) at each level transition — exactly what the official scorer needs per level."""
+    game_id: str
+    won: bool
+    actions_used: int
+    levels_completed: int
+    resets: int = 0
+    level_action_marks: list[tuple[int, int]] = field(default_factory=list)
+    transitions: list[Transition] = field(default_factory=list)
+
+    def level_actions(self) -> list[int]:
+        """Actions spent on each *completed* level, derived from the transition marks."""
+        out: list[int] = []
+        prev = 0
+        for _lvl, cum in self.level_action_marks:
+            out.append(cum - prev)
+            prev = cum
+        return out

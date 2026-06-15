@@ -58,25 +58,53 @@ def _run(cmd: list[str]) -> tuple[int, str]:
     return p.returncode, out
 
 
-def _wait_ready(slug: str, timeout: int = 600) -> None:
-    """Block until the dataset finishes processing — else the kernel mounts nothing."""
-    print(f"waiting for dataset {slug} to be ready ...")
-    for _ in range(max(1, timeout // 10)):
-        _, out = _run(["kaggle", "datasets", "status", slug])
-        if "ready" in out.lower():
-            print("dataset ready.")
-            return
-        time.sleep(10)
-    print("WARNING: dataset not 'ready' after wait; pushing kernel anyway")
+def _wait_for_version(slug: str, token: str, timeout: int = 900) -> None:
+    """Block until the dataset serves the NEW version, confirmed by downloading a sentinel
+    VERSION.txt whose content matches ``token``.
+
+    'kaggle datasets status' reports the dataset 'ready' for the PREVIOUS version while a new
+    one is still processing — that race silently mounted stale code/config three times. Verifying
+    downloadable *content* is the reliable signal.
+    """
+    import zipfile
+    print(f"waiting for dataset {slug} to serve new version (token {token[:8]}) ...")
+    for _ in range(max(1, timeout // 15)):
+        with tempfile.TemporaryDirectory() as t:
+            subprocess.run(["kaggle", "datasets", "download", slug, "-f", "VERSION.txt",
+                            "-p", t, "--unzip"], capture_output=True, text=True)
+            content = None
+            for root, _dirs, files in os.walk(t):
+                for fn in files:
+                    p = os.path.join(root, fn)
+                    if fn == "VERSION.txt":
+                        content = open(p).read().strip()
+                    elif fn.endswith(".zip"):
+                        try:
+                            with zipfile.ZipFile(p) as z:
+                                if "VERSION.txt" in z.namelist():
+                                    content = z.read("VERSION.txt").decode().strip()
+                        except Exception:
+                            pass
+            if content == token:
+                print("new dataset version is live.")
+                return
+        time.sleep(15)
+    print("WARNING: new dataset version not confirmed within timeout; pushing kernel anyway")
 
 
-def _stage_dataset(user: str, run_args: list[str], tmp: str) -> str:
+def _stage_dataset(user: str, run_args: list[str], tmp: str, token: str,
+                   extra_data: str | None = None) -> str:
     d = os.path.join(tmp, "dataset")
     os.makedirs(d)
     for sub in ("src", "scripts", "configs"):
         shutil.copytree(os.path.join(REPO, sub), os.path.join(d, sub),
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copy(os.path.join(REPO, "kaggle", "kaggle_entry.py"), d)
+    if extra_data:                                   # ship the pre-collected real-trajectory buffer
+        os.makedirs(os.path.join(d, "data"), exist_ok=True)
+        shutil.copy(extra_data, os.path.join(d, "data", os.path.basename(extra_data)))
+    with open(os.path.join(d, "VERSION.txt"), "w") as f:  # sentinel for _wait_for_version
+        f.write(token)
     with open(os.path.join(d, "run_args.json"), "w") as f:
         json.dump(run_args, f)
     with open(os.path.join(d, "dataset-metadata.json"), "w") as f:
@@ -119,10 +147,16 @@ def main() -> None:
     ap.add_argument("--wm-steps", type=int, default=25000)
     ap.add_argument("--ac-steps", type=int, default=8000)
     ap.add_argument("--ckpt-every", type=int, default=1000)
+    ap.add_argument("--stages", default="collect,jepa,wm,ac", help="train_all stages (add 'eval')")
+    ap.add_argument("--eval-games", type=int, default=2)
+    ap.add_argument("--eval-levels", type=int, default=2)
+    ap.add_argument("--eval-actions", type=int, default=24)
     ap.add_argument("--wandb", action="store_true", help="live W&B dashboard (needs WANDB key)")
     ap.add_argument("--no-internet", action="store_true", help="disable kernel internet (no W&B)")
     ap.add_argument("--skip-data", action="store_true",
                     help="re-push the kernel only; reuse the already-uploaded code dataset")
+    ap.add_argument("--extra-data", default=None,
+                    help="local replay buffer (.npz of real ARC-AGI-3 trajectories) to ship + merge")
     args = ap.parse_args()
 
     user = _username()
@@ -140,18 +174,30 @@ def main() -> None:
         "--games", str(args.games), "--levels", str(args.levels),
         "--jepa-steps", str(args.jepa_steps), "--wm-steps", str(args.wm_steps),
         "--ac-steps", str(args.ac_steps), "--ckpt-every", str(args.ckpt_every),
+        "--stages", args.stages,
+        "--eval-games", str(args.eval_games), "--eval-levels", str(args.eval_levels),
+        "--eval-actions", str(args.eval_actions),
     ] + (["--wandb"] if args.wandb else [])
+    if args.extra_data:                              # path is resolved against ROOT in kaggle_entry
+        run_args += ["--extra-data", os.path.join("data", os.path.basename(args.extra_data))]
 
+    token = str(time.time())                     # unique sentinel for this upload
     with tempfile.TemporaryDirectory() as tmp:
         if not args.skip_data:
-            ds = _stage_dataset(user, run_args, tmp)
-            # create the code dataset, or version it if it already exists
-            rc, out = _run(["kaggle", "datasets", "create", "-p", ds, "-r", "zip"])
-            if rc != 0 and ("already exists" in out or "409" in out):
-                _run(["kaggle", "datasets", "version", "-p", ds, "-m", "update", "-r", "zip"])
+            ds = _stage_dataset(user, run_args, tmp, token, extra_data=args.extra_data)
+            # VERSION-FIRST: `datasets create` on an existing slug exits 0 without updating, so
+            # creating-first silently froze the dataset. Try version; create only if missing.
+            rc, out = _run(["kaggle", "datasets", "version", "-p", ds, "-m", "update", "-r", "zip"])
+            if rc != 0 and ("404" in out or "not found" in out.lower()
+                            or "does not exist" in out.lower()):
+                rc2, _ = _run(["kaggle", "datasets", "create", "-p", ds, "-r", "zip"])
+                if rc2 != 0:
+                    raise SystemExit("dataset create failed (see output above)")
             elif rc != 0:
-                raise SystemExit("dataset upload failed (see output above)")
-            _wait_ready(f"{user}/arcjepa-src")   # critical: kernel mounts nothing if not ready
+                raise SystemExit("dataset version failed (see output above)")
+            # critical: confirm the NEW version is actually served before pushing the kernel,
+            # else it mounts stale code/config (the recurring versioning race)
+            _wait_for_version(f"{user}/arcjepa-src", token)
 
         kd = _stage_kernel(user, tmp, not args.no_internet, run_args, wandb_key, config_yaml)
         rc, _ = _run(["kaggle", "kernels", "push", "-p", kd])

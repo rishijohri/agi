@@ -15,7 +15,7 @@ from ..models.world_model import WorldModel
 from ..planning.cem_mpc import CEMPlanner
 from ..planning.mcts import MCTSPlanner
 from ..planning.actor_critic import Actor, ACPlanner
-from ..planning.intrinsic import NoveltyMemory
+from ..planning.intrinsic import NoveltyMemory, prediction_error_curiosity
 from ..adaptation.ttt import inject_lora, reset_lora, adapt_to_game
 from .base_agent import Agent
 
@@ -38,6 +38,7 @@ class JEPAAgent(Agent):
                 self.model, cfg.plan, cfg.action, self.novelty)
         self._game_id: str | None = None
         self._game_transitions: list[Transition] = []
+        self.curiosity_total: float = 0.0     # accumulated prediction-error curiosity (exploration signal)
 
     def reset(self, game_id: str | None = None) -> None:
         if game_id != self._game_id:                 # new game -> forget per-game state
@@ -45,7 +46,10 @@ class JEPAAgent(Agent):
                 reset_lora(self.model.dynamics)
             self.novelty = NoveltyMemory(self.cfg.encoder.dim, device=str(self.device))
             self.planner.novelty = self.novelty
+            if hasattr(self.planner, "goal"):
+                self.planner.goal = None       # forget the per-game self-generated goal
             self._game_transitions = []
+            self.curiosity_total = 0.0
             self._game_id = game_id
 
     def _grid_tensor(self, frame: Frame) -> torch.Tensor:
@@ -53,13 +57,26 @@ class JEPAAgent(Agent):
 
     @torch.no_grad()
     def act(self, frame: Frame) -> Action:
-        return self.planner.plan(self._grid_tensor(frame))
+        return self.planner.plan(self._grid_tensor(frame), frame.available_actions or None)
 
     @torch.no_grad()
     def observe(self, transition: Transition) -> None:
         self._game_transitions.append(transition)
-        self.novelty.add(self.model.encode_pooled_grid(
-            self._grid_tensor(transition.next_frame)))
+        nxt_pooled = self.model.encode_pooled_grid(self._grid_tensor(transition.next_frame))
+        self.novelty.add(nxt_pooled)
+        # self-generated goal: a level-completing frame is a known-good state to steer back toward
+        if transition.reward > 0 and self.cfg.plan.goal_weight > 0 and hasattr(self.planner, "goal"):
+            self.planner.goal = nxt_pooled[0]
+        # prediction-error curiosity on the real transition (surprise -> exploration signal)
+        if self.cfg.plan.curiosity_weight > 0:
+            ax = transition.action.x if transition.action.x is not None else -1
+            ay = transition.action.y if transition.action.y is not None else -1
+            cur = prediction_error_curiosity(
+                self.model, self._grid_tensor(transition.frame),
+                self._grid_tensor(transition.next_frame),
+                torch.tensor([transition.action.kind], device=self.device),
+                torch.tensor([[ax, ay]], device=self.device))
+            self.curiosity_total += self.cfg.plan.curiosity_weight * float(cur.mean())
 
     def adapt(self) -> dict:
         """Run per-game test-time adaptation on the experience gathered so far this game."""

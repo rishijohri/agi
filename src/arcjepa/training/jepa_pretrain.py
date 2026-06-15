@@ -13,8 +13,9 @@ import torch
 from ..config import Config
 from ..models.world_model import WorldModel
 from ..utils import get_device, Logger, save_checkpoint
-from .masking import make_jepa_masks
+from .masking import make_jepa_masks, make_tube_mask
 from .ema import update_ema, ema_momentum
+from .schedule import lr_at, apply_lr, wd_at, apply_wd
 from .losses import jepa_loss, vicreg_regularizer
 from ..metrics.representation import collapse_report
 
@@ -24,11 +25,12 @@ def _gather(x: torch.Tensor, index: torch.Tensor) -> torch.Tensor:
 
 
 def jepa_pretrain_step(model: WorldModel, grids: torch.Tensor, cfg: Config,
-                       optimizer: torch.optim.Optimizer, step: int) -> dict[str, float]:
+                       optimizer: torch.optim.Optimizer, step: int,
+                       masks: tuple[torch.Tensor, torch.Tensor] | None = None) -> dict[str, float]:
     model.train()
     B = grids.size(0)
     gh, gw = model.encoder.tokenizer.grid_h, model.encoder.tokenizer.grid_w
-    ctx_idx, tgt_idx = make_jepa_masks(gh, gw, cfg.masking, B, grids.device)
+    ctx_idx, tgt_idx = masks if masks is not None else make_jepa_masks(gh, gw, cfg.masking, B, grids.device)
 
     context_repr = model.encode(grids, token_index=ctx_idx)        # [B,K,enc]
     with torch.no_grad():
@@ -66,7 +68,14 @@ def _synthetic_grid_batch(cfg: Config, rng: np.random.Generator) -> torch.Tensor
 
 def pretrain(cfg: Config, data_iter: Iterator[torch.Tensor] | None = None,
              run_dir: str = "runs/jepa", ckpt_path: str | None = None,
-             ckpt_every: int = 0, use_wandb: bool = False) -> WorldModel:
+             ckpt_every: int = 0, use_wandb: bool = False,
+             allow_synthetic_fallback: bool = False) -> WorldModel:
+    if data_iter is None and not allow_synthetic_fallback:
+        raise RuntimeError(
+            "pretrain() called with no data_iter. Real training must provide data (real "
+            "ARC-AGI-3 trajectories and/or the procedural generator via train_all.py). Pass "
+            "allow_synthetic_fallback=True ONLY for a no-data sanity/CI run on random grids."
+        )
     device = get_device(cfg.device)
     model = WorldModel(cfg).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.train.lr,
@@ -74,10 +83,22 @@ def pretrain(cfg: Config, data_iter: Iterator[torch.Tensor] | None = None,
     logger = Logger(run_dir, use_wandb=use_wandb, config=cfg.to_dict())
     rng = np.random.default_rng(cfg.train.seed)
 
+    gh, gw = model.encoder.tokenizer.grid_h, model.encoder.tokenizer.grid_w
     for step in range(cfg.train.max_steps):
-        grids = (next(data_iter) if data_iter is not None
-                 else _synthetic_grid_batch(cfg, rng)).to(device)
-        metrics = jepa_pretrain_step(model, grids, cfg, opt, step)
+        apply_lr(opt, lr_at(step, cfg.train.lr, cfg.train.warmup_steps, cfg.train.max_steps))
+        apply_wd(opt, wd_at(step, cfg.train.weight_decay, cfg.train.weight_decay_final,
+                            cfg.train.max_steps))
+        if cfg.masking.use_tube:
+            # V-JEPA tube masking: a clip [B,T,H,W] with ONE spatial mask shared across its frames
+            clip = next(data_iter)
+            B0, T = clip.shape[:2]
+            grids = clip.reshape(B0 * T, *clip.shape[2:]).to(device)
+            masks = make_tube_mask(gh * gw, cfg.masking.tube_mask_ratio, grids.size(0), device)
+            metrics = jepa_pretrain_step(model, grids, cfg, opt, step, masks=masks)
+        else:
+            grids = (next(data_iter) if data_iter is not None
+                     else _synthetic_grid_batch(cfg, rng)).to(device)
+            metrics = jepa_pretrain_step(model, grids, cfg, opt, step)
         if step % cfg.train.log_every == 0:
             with torch.no_grad():
                 z = model.encode(grids).reshape(-1, cfg.encoder.dim)

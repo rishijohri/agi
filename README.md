@@ -1,5 +1,9 @@
 # arcjepa — JEPA world-model agent for ARC-AGI-3
 
+> **New here (or a fresh session)?** Start with **[instructions.md](instructions.md)** — orientation,
+> current state, how to run, the improvement loop, and hard-won gotchas. Open gaps: [docs/GAPS.md](docs/GAPS.md).
+
+
 A research-grounded scaffold for the **ARC Prize 2026 / ARC-AGI-3** competition, built around a
 **JEPA latent world model** (V-JEPA 2-AC style) with planning, intrinsic exploration, and per-game
 test-time adaptation. See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the design rationale
@@ -62,7 +66,13 @@ Live loss curves via `--wandb` (run `wandb login` locally; the key is injected i
 the real-time capability matrix: [kaggle/README.md](kaggle/README.md). Run the same pipeline
 locally with `python scripts/train_all.py --out-dir checkpoints`.
 
-## Status — fully implemented, no stubs (verified on MPS, `pytest` = 38 green)
+## Status — REAL ARC-AGI-3 SDK integrated, no stubs (verified on MPS, `pytest` = 46 green)
+> **Runs on the real benchmark** (not synthetic-only): binds the official `arc_agi`/`arcengine` SDK,
+> plays the 25 public games offline, scores with the SDK's own calculator, and submits through the
+> ARC-AGI-3-Agents gateway. First real scores: random **0.351**, AC model **0.089** (RHAE²·100, 25 games)
+> — the model needs the full GPU run to beat the floor. See [docs/experiments/iteration-03.md](docs/experiments/iteration-03.md).
+> Real eval: `python scripts/eval_real.py --planner random` (then `--planner ac --ckpt … --ac-ckpt …`).
+
 Every component is real code, not a placeholder:
 - **Model:** discrete-grid ViT encoder (+EMA target), JEPA predictor, action-conditioned
   world-model dynamics, and reward / value / termination / action-effect / **policy** heads.
@@ -76,8 +86,9 @@ Every component is real code, not a placeholder:
 - **Env + submission:** `ArcEnv` SDK binding (injectable client → mapping unit-tested offline),
   evaluation harness with generalization-gap reporting, and the offline Kaggle entrypoint.
 
-The only thing not exercisable offline is the live `arc-agi` SDK itself (⚠️ confirm its exact
-symbols, [PLAN.md §10](PLAN.md)); its FrameData↔Frame mapping is fully tested via a fake client.
+The official `arc_agi`/`arcengine` SDK is now bound for real and exercised **offline** against the
+25 downloaded public games (`env/arc_env.py`, tested in `tests/test_arc_env.py`); the only thing
+that needs the network is the *online* leaderboard gateway during a scored submission.
 
 ## Layout
 `src/arcjepa/{env,models,training,planning,agents,adaptation,metrics,utils}` — see PLAN.md §8.

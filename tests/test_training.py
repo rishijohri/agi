@@ -38,3 +38,30 @@ def test_cem_planner_returns_action(tiny_cfg):
                          (1, tiny_cfg.grid.height, tiny_cfg.grid.width))
     action = planner.plan(grid)
     assert 0 <= action.kind < tiny_cfg.action.num_action_types
+
+
+def test_lr_schedule():
+    from arcjepa.training.schedule import lr_at
+    assert lr_at(0, 1.0, 10, 100) < lr_at(9, 1.0, 10, 100)        # warmup ramps up
+    assert abs(lr_at(10, 1.0, 10, 100) - 1.0) < 1e-6             # peak at end of warmup
+    assert lr_at(100, 1.0, 10, 100) < lr_at(10, 1.0, 10, 100)    # cosine decays after
+
+
+def test_jepa_step_with_vicreg(tiny_cfg):
+    tiny_cfg.train.vicreg_var_weight = 1.0
+    tiny_cfg.train.vicreg_cov_weight = 1.0
+    model = WorldModel(tiny_cfg)
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    grids = torch.randint(0, tiny_cfg.grid.num_colors,
+                          (tiny_cfg.train.batch_size, tiny_cfg.grid.height, tiny_cfg.grid.width))
+    out = jepa_pretrain_step(model, grids, tiny_cfg, opt, step=0)
+    assert out["vicreg"] > 0 and math.isfinite(out["jepa_loss"])
+
+
+def test_world_model_uses_per_stage_batch(tiny_cfg):
+    tiny_cfg.world_model.batch_size = 8       # smaller than train.batch_size
+    from arcjepa.training.world_model_train import _synthetic_sequence_batch
+    import numpy as np
+    b = _synthetic_sequence_batch(tiny_cfg, np.random.default_rng(0),
+                                  tiny_cfg.world_model.max_context, tiny_cfg.world_model.batch_size)
+    assert b["grids"].shape[0] == 8

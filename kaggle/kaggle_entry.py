@@ -117,6 +117,12 @@ for i in range(len(args) - 1):
             v = v[len("/kaggle/input/arcjepa-src/"):]
         args[i + 1] = v if os.path.isabs(v) else os.path.join(ROOT, v)
 
+# Resolve --extra-data (a shipped real-trajectory buffer) against the dataset ROOT too.
+for i in range(len(args) - 1):
+    if args[i] == "--extra-data":
+        v = args[i + 1]
+        args[i + 1] = v if os.path.isabs(v) else os.path.join(ROOT, v)
+
 # If the config was injected by the launcher, write it locally and point --config at it
 # (removes the dataset dependency entirely -> immune to dataset-versioning races).
 if CONFIG_YAML:

@@ -55,6 +55,54 @@ class ReplayBuffer:
         if len(self._episodes) > self.capacity:
             self._episodes.pop(0)
 
+    def save(self, path: str) -> None:
+        """Persist compactly to a single ``.npz`` (concatenated arrays + episode offsets).
+        Smaller and faster to mmap than a pickle — enables larger-than-pickle corpora."""
+        if not self._episodes:
+            np.savez_compressed(path, empty=np.array(True))
+            return
+        np.savez_compressed(
+            path,
+            frames=np.concatenate([ep.frames for ep in self._episodes], axis=0),
+            f_off=np.cumsum([0] + [ep.frames.shape[0] for ep in self._episodes]),
+            kind=np.concatenate([ep.kind for ep in self._episodes]),
+            xy=np.concatenate([ep.xy for ep in self._episodes]),
+            reward=np.concatenate([ep.reward for ep in self._episodes]),
+            done=np.concatenate([ep.done for ep in self._episodes]),
+            changed=np.concatenate([ep.changed for ep in self._episodes]),
+            s_off=np.cumsum([0] + [len(ep) for ep in self._episodes]),
+        )
+
+    @classmethod
+    def load(cls, path: str, mmap: bool = False,
+             capacity_episodes: int = 100_000) -> "ReplayBuffer":
+        """Load a buffer saved with :meth:`save`. ``mmap=True`` keeps the (large) frame array on
+        disk and slices it lazily at sample time — streaming without holding it all in RAM."""
+        data = np.load(path, mmap_mode="r" if mmap else None, allow_pickle=False)
+        buf = cls(capacity_episodes=capacity_episodes)
+        if "frames" not in data:
+            return buf
+        f_off, s_off = np.asarray(data["f_off"]), np.asarray(data["s_off"])
+        frames, kind, xy = data["frames"], data["kind"], data["xy"]
+        reward, done, changed = data["reward"], data["done"], data["changed"]
+        for i in range(len(s_off) - 1):
+            buf._episodes.append(_Episode(
+                frames=frames[f_off[i]:f_off[i + 1]],               # memmap view when mmap=True
+                kind=np.asarray(kind[s_off[i]:s_off[i + 1]]),
+                xy=np.asarray(xy[s_off[i]:s_off[i + 1]]),
+                reward=np.asarray(reward[s_off[i]:s_off[i + 1]]),
+                done=np.asarray(done[s_off[i]:s_off[i + 1]]),
+                changed=np.asarray(changed[s_off[i]:s_off[i + 1]]),
+            ))
+        return buf
+
+    def merge(self, other: "ReplayBuffer") -> None:
+        """Append another buffer's episodes (e.g. real ARC-AGI-3 trajectories into a procedural
+        buffer) so the world model trains on a real + synthetic mix."""
+        self._episodes.extend(other._episodes)
+        if len(self._episodes) > self.capacity:
+            self._episodes = self._episodes[-self.capacity:]
+
     def __len__(self) -> int:
         return sum(len(ep) for ep in self._episodes)
 

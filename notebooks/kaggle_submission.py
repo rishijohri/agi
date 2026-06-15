@@ -1,87 +1,92 @@
-"""Kaggle submission entrypoint (PLAN Phase 5) — runs OFFLINE on the Kaggle GPU.
+"""ARC-AGI-3 Kaggle submission — JEPA world-model agent, real gateway scoring.
 
-Convert to a Kaggle Notebook. Constraints (verify on the Rules tab):
-- NO internet: load pretrained weights from an attached Kaggle Dataset; no API calls.
-- Runtime limit (≤6h for ARC-AGI-3; ⚠️ one source cites <12h — verify) for inference + per-game TTA.
-- Pretraining itself has NO compute cap (train on Kaggle GPU / external; only the submission run is bounded).
-- Open-source (CC0/MIT-0) required.
+This file documents the CELLS of the Kaggle submission notebook. The scored submission runs the
+official ARC-AGI-3-Agents framework (``main.py --agent myagent``) against the competition GATEWAY
+(the private 110 games) — the gateway computes the authoritative score into submission.parquet.
+There is NO synthetic dry-run / fake-score path: our agent (notebooks/my_agent.py ->
+arcjepa.submission.JepaArcPolicy) plays the real games with the trained weights, or it errors.
 
-Flow: load WorldModel weights -> for each game/level: run the JEPAAgent (with online TTA) ->
-report RHAE. Against the live benchmark, pass an ``ArcEnv`` wired to the official SDK
-(env/arc_env.py). With no SDK present, this runs a local **synthetic dry-run** so the
-pipeline is verifiable end-to-end offline.
+Attach three datasets to the notebook:
+  1. the Competition data  (arc-prize-2026-arc-agi-3)  — wheels + framework + gateway
+  2. the arcjepa source     (e.g. rishijohri/arcjepa-src, what scripts/kaggle_launch.py uploads)
+  3. the trained weights    (world_model.pt + actor_critic.pt from the training run)
+
+Convert to a Kaggle Notebook and run each `# === CELL n ===` block as one cell. Settings:
+Internet OFF, Accelerator GPU (P100). Validated offline: the agent core (JepaArcPolicy) round-
+trips against real frames in tests/ and scripts/eval_real.py reproduces the official score.
 """
-from __future__ import annotations
 
+# === CELL 0 — install the official SDK from the bundled competition wheels (offline) ===
+CELL_0 = r"""
+!pip install --no-index --find-links \
+    /kaggle/input/competitions/arc-prize-2026-arc-agi-3/arc_agi_3_wheels \
+    arc-agi python-dotenv
+"""
+
+# === CELL 1 — stage our agent into the framework (no code duplication; copy from the dataset) ===
+CELL_1 = r"""
+import os, shutil, glob
+
+COMP = "/kaggle/input/competitions/arc-prize-2026-arc-agi-3"
+WORK = "/kaggle/working/ARC-AGI-3-Agents"
+
+# copy the framework to a writable location
+if os.path.exists(WORK):
+    shutil.rmtree(WORK)
+shutil.copytree(f"{COMP}/ARC-AGI-3-Agents", WORK)
+
+# locate our committed agent adapter (notebooks/my_agent.py) in the attached arcjepa dataset
+my_agent = next(iter(glob.glob("/kaggle/input/**/notebooks/my_agent.py", recursive=True)), None)
+assert my_agent, "attach the arcjepa source dataset (must contain notebooks/my_agent.py)"
+shutil.copy(my_agent, f"{WORK}/agents/templates/my_agent.py")
+
+# minimal registry: only import what we need (the stock __init__ eagerly imports heavy templates)
+with open(f"{WORK}/agents/__init__.py", "w") as f:
+    f.write('''from typing import Type
+from dotenv import load_dotenv
+from .agent import Agent, Playback
+from .swarm import Swarm
+from .templates.random_agent import Random
+from .templates.my_agent import MyAgent
+load_dotenv()
+AVAILABLE_AGENTS: dict[str, Type[Agent]] = {"random": Random, "myagent": MyAgent}
+''')
+
+# point the framework at the local gateway (online API to gateway:8001, no internet needed)
+with open(f"{WORK}/.env", "w") as f:
+    f.write('''SCHEME=http
+HOST=gateway
+PORT=8001
+ARC_API_KEY=test-key-123
+ARC_BASE_URL=http://gateway:8001/
+OPERATION_MODE=online
+RECORDINGS_DIR=/kaggle/working/server_recording
+''')
+print("staged MyAgent from", my_agent)
+"""
+
+# === CELL 2 — run against the gateway during the competition rerun (else this is a no-op) ===
+CELL_2 = r"""
 import os
-import sys
+if os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
+    # wait for the gateway, then play every game with our agent (gateway writes the scorecard)
+    !curl --fail --retry 999 --retry-all-errors --retry-delay 5 \
+          --retry-max-time 600 http://gateway:8001/api/games
+    !cd /kaggle/working/ARC-AGI-3-Agents && MPLBACKEND=agg python main.py --agent myagent
+"""
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
-
-import torch
-
-from arcjepa.config import Config, dev_config
-from arcjepa.models.world_model import WorldModel
-from arcjepa.agents import JEPAAgent
-from arcjepa.env.arc_env import ArcEnv
-from arcjepa.env.synthetic import (
-    SyntheticArcEnv, default_splits, human_baselines, NUM_LEVELS,
-)
-from arcjepa.evaluation import evaluate
-from arcjepa.utils import get_device
-
-
-def load_model(ckpt_path: str) -> tuple[WorldModel, Config]:
-    state = torch.load(ckpt_path, map_location="cpu")
-    cfg = Config.from_dict(state["config"])
-    model = WorldModel(cfg)
-    # strict=False: LoRA adapters are injected at agent init, not present in the checkpoint
-    model.load_state_dict(state["model"], strict=False)
-    return model, cfg
-
-
-def build_agent(ckpt_path: str | None, planner: str = "mcts"):
-    if ckpt_path and os.path.exists(ckpt_path):
-        model, cfg = load_model(ckpt_path)
-    else:
-        cfg = dev_config()
-        model = WorldModel(cfg)            # untrained: pipeline dry-run only
-        print("⚠️ no checkpoint found — running with an UNTRAINED model (dry-run).")
-    device = get_device(cfg.device)
-    return JEPAAgent(model, cfg, device, planner=planner), cfg
-
-
-def run_competition(agent, cfg, api_key: str | None = None) -> dict:
-    """Real offline run against the ARC-AGI-3 SDK (no human baselines available -> RHAE
-    falls back to the agent's own action counts; the official scorecard is authoritative)."""
-    env = ArcEnv(cfg.grid, cfg.action, api_key=api_key)
-    _, report = evaluate(env, agent, env.available_games, num_levels=NUM_LEVELS,
-                         max_actions=cfg.plan.max_actions_per_level, tta=cfg.tta.enabled)
-    return report
-
-
-def run_synthetic_dry_run(agent, cfg, n_games: int = 2, num_levels: int = 3) -> dict:
-    """Local, offline, no-SDK verification of the full submission flow + RHAE."""
-    ids = default_splits(n_eval=n_games)["eval_ood"]      # unseen family => honest estimate
-    env = SyntheticArcEnv(cfg.grid, cfg.action, ids)
-    hb = human_baselines(cfg.grid, cfg.action, ids, num_levels)
-    _, report = evaluate(env, agent, ids, num_levels, cfg.plan.max_actions_per_level,
-                         hb, tta=cfg.tta.enabled)
-    return report
-
-
-def main() -> None:
-    ckpt = os.environ.get("ARCJEPA_CKPT", "checkpoints/world_model.pt")
-    agent, cfg = build_agent(ckpt, planner="mcts")
-    try:
-        report = run_competition(agent, cfg)                # real SDK (offline, on Kaggle)
-        print("=== competition report ===")
-    except ImportError:
-        report = run_synthetic_dry_run(agent, cfg)          # local dry-run without the SDK
-        print("=== synthetic dry-run report (no SDK) ===")
-    for k, v in report.items():
-        print(f"  {k}: {v}")
-
+# === CELL 3 — local/non-rerun: write a placeholder submission so "Save Version" succeeds ===
+CELL_3 = r"""
+import os
+if not os.getenv('KAGGLE_IS_COMPETITION_RERUN'):
+    import pandas as pd
+    pd.DataFrame(data=[['1_0', '1', True, 1]],
+                 columns=['row_id', 'game_id', 'end_of_game', 'score']
+                 ).to_parquet('/kaggle/working/submission.parquet', index=False)
+"""
 
 if __name__ == "__main__":
-    main()
+    print(__doc__)
+    for name in ("CELL_0", "CELL_1", "CELL_2", "CELL_3"):
+        print(f"\n# {'='*70}\n# {name}\n# {'='*70}")
+        print(globals()[name])

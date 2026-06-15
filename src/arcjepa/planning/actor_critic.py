@@ -31,17 +31,20 @@ class Actor(nn.Module):
         self.coord_log_std = nn.Parameter(torch.zeros(2))
         self.click_index = action.num_simple_actions + int(action.has_undo)
 
-    def distributions(self, pooled: torch.Tensor):
+    def distributions(self, pooled: torch.Tensor, mask: torch.Tensor | None = None):
         h = self.net(pooled)
-        kind = torch.distributions.Categorical(logits=self.kind_logits(h))
+        logits = self.kind_logits(h)
+        if mask is not None:                       # mask: [A] or [B,A], 0=legal, -inf=illegal
+            logits = logits + mask
+        kind = torch.distributions.Categorical(logits=logits)
         mean = (self.action.coord_range - 1) * torch.sigmoid(self.coord_mean(h))
         std = F.softplus(self.coord_log_std) + 0.1
         coord = torch.distributions.Normal(mean, std)
         return kind, coord
 
-    def sample(self, pooled: torch.Tensor):
+    def sample(self, pooled: torch.Tensor, mask: torch.Tensor | None = None):
         """Return (action_kind [B], action_xy [B,2], logprob [B], entropy [B])."""
-        kdist, cdist = self.distributions(pooled)
+        kdist, cdist = self.distributions(pooled, mask)
         kind = kdist.sample()
         coord = cdist.sample()
         is_click = (kind == self.click_index).float()
@@ -52,13 +55,72 @@ class Actor(nn.Module):
         return kind, xy, logp, ent
 
 
+def symlog(x: torch.Tensor) -> torch.Tensor:
+    return torch.sign(x) * torch.log1p(torch.abs(x))
+
+
+def symexp(x: torch.Tensor) -> torch.Tensor:
+    return torch.sign(x) * torch.expm1(torch.abs(x))
+
+
 class Critic(nn.Module):
+    """Scalar value critic (MSE regression)."""
+
     def __init__(self, enc_dim: int, hidden: int = 256):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(enc_dim, hidden), nn.GELU(), nn.Linear(hidden, 1))
 
     def forward(self, pooled: torch.Tensor) -> torch.Tensor:
         return self.net(pooled).squeeze(-1)
+
+    def value(self, pooled: torch.Tensor) -> torch.Tensor:
+        return self.forward(pooled)
+
+    def loss(self, pooled: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        return F.mse_loss(self.forward(pooled), target)
+
+
+class TwoHotCritic(nn.Module):
+    """DreamerV3 critic: predict the value distribution over symlog-spaced bins via a two-hot
+    target + cross-entropy. Robust to the wide dynamic range of returns; ``value()`` decodes the
+    softmax expectation back through symexp."""
+
+    def __init__(self, enc_dim: int, num_bins: int = 41, vmax: float = 20.0, hidden: int = 256):
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(enc_dim, hidden), nn.GELU(), nn.Linear(hidden, num_bins))
+        self.register_buffer("bins", torch.linspace(-vmax, vmax, num_bins))
+
+    def logits(self, pooled: torch.Tensor) -> torch.Tensor:
+        return self.net(pooled)
+
+    def value(self, pooled: torch.Tensor) -> torch.Tensor:
+        probs = torch.softmax(self.logits(pooled), dim=-1)
+        return symexp((probs * self.bins).sum(dim=-1))
+
+    def _two_hot(self, target: torch.Tensor) -> torch.Tensor:
+        """Encode real-valued ``target`` as a two-hot vector over symlog bins. [...]-> [...,K]."""
+        x = symlog(target).clamp(self.bins[0], self.bins[-1])
+        hi = torch.searchsorted(self.bins, x.contiguous()).clamp(1, self.bins.numel() - 1)
+        lo = hi - 1
+        lo_v, hi_v = self.bins[lo], self.bins[hi]
+        w_hi = ((x - lo_v) / (hi_v - lo_v + 1e-8)).clamp(0, 1)
+        out = torch.zeros(*target.shape, self.bins.numel(), device=target.device)
+        out.scatter_(-1, lo.unsqueeze(-1), (1.0 - w_hi).unsqueeze(-1))
+        out.scatter_(-1, hi.unsqueeze(-1), w_hi.unsqueeze(-1))
+        return out
+
+    def loss(self, pooled: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        logp = torch.log_softmax(self.logits(pooled), dim=-1)
+        return -(self._two_hot(target.detach()) * logp).sum(dim=-1).mean()
+
+    def forward(self, pooled: torch.Tensor) -> torch.Tensor:
+        return self.value(pooled)
+
+
+def build_critic(enc_dim: int, plan_cfg) -> nn.Module:
+    """Two-hot symlog critic when ``plan_cfg.value_bins > 0`` (DreamerV3), else the scalar critic."""
+    bins = getattr(plan_cfg, "value_bins", 0)
+    return TwoHotCritic(enc_dim, num_bins=bins) if bins and bins > 1 else Critic(enc_dim)
 
 
 def lambda_returns(reward: torch.Tensor, value: torch.Tensor, cont: torch.Tensor,
@@ -96,20 +158,23 @@ def _imagine_states(model, actor: Actor, init_latent: torch.Tensor, horizon: int
             torch.stack(conts, 1), model.pool(cur))
 
 
-def train_in_imagination(model, actor: Actor, critic: Critic, init_latent: torch.Tensor,
+def train_in_imagination(model, actor: Actor, critic, init_latent: torch.Tensor,
                          plan_cfg: PlanConfig, opt_actor: torch.optim.Optimizer,
-                         opt_critic: torch.optim.Optimizer) -> dict[str, float]:
-    """One actor-critic update from imagined rollouts seeded at ``init_latent`` [B,N,enc]."""
+                         opt_critic: torch.optim.Optimizer, target_critic=None) -> dict[str, float]:
+    """One actor-critic update from imagined rollouts seeded at ``init_latent`` [B,N,enc].
+    ``target_critic`` (an EMA copy) provides the bootstrap value (DreamerV3 stability); ``critic``
+    may be scalar (MSE) or two-hot symlog (CE) — both expose ``.value`` and ``.loss``."""
     H = plan_cfg.horizon
     pooled_states, rewards, conts, final_pooled = _imagine_states(model, actor, init_latent, H)
+    tcrit = target_critic if target_critic is not None else critic
 
-    values = critic(pooled_states)                              # [B,H], grad -> critic
     with torch.no_grad():
-        bootstrap = critic(final_pooled)
-        targets = lambda_returns(rewards, values.detach(), conts, bootstrap,
+        boot_values = tcrit.value(pooled_states)               # [B,H] from the slow target critic
+        bootstrap = tcrit.value(final_pooled)                  # [B]
+        targets = lambda_returns(rewards, boot_values, conts, bootstrap,
                                  plan_cfg.discount, plan_cfg.gae_lambda)
 
-    critic_loss = F.mse_loss(values, targets)
+    critic_loss = critic.loss(pooled_states, targets)          # MSE (scalar) or two-hot CE
     opt_critic.zero_grad(set_to_none=True)
     critic_loss.backward()
     opt_critic.step()
@@ -119,7 +184,9 @@ def train_in_imagination(model, actor: Actor, critic: Critic, init_latent: torch
     _, _, logp, ent = actor.sample(flat)
     logp = logp.reshape(rewards.shape)
     ent = ent.reshape(rewards.shape)
-    advantage = (targets - values.detach())
+    with torch.no_grad():
+        baseline = critic.value(pooled_states)
+    advantage = (targets - baseline)
     actor_loss = -(logp * advantage).mean() - plan_cfg.entropy_coef * ent.mean()
     opt_actor.zero_grad(set_to_none=True)
     actor_loss.backward()
@@ -141,25 +208,41 @@ class ACPlanner:
         self.novelty = novelty
 
     @torch.no_grad()
-    def plan(self, grid: torch.Tensor) -> Action:
+    def plan(self, grid: torch.Tensor, available: tuple[int, ...] | None = None) -> Action:
         pooled = self.model.pool(self.model.encode(grid))      # [1, enc]
-        kind, xy, _, _ = self.actor.sample(pooled)
+        mask = None
+        if available:
+            A = self.actor.action.num_action_types
+            mask = torch.full((A,), float("-inf"), device=pooled.device)
+            for k in available:
+                if 0 <= k < A:
+                    mask[k] = 0.0
+        kind, xy, _, _ = self.actor.sample(pooled, mask=mask)
         k, x, y = int(kind[0]), int(xy[0, 0]), int(xy[0, 1])
         return Action(kind=k, x=x, y=y) if x >= 0 else Action(kind=k)
 
 
-def train_actor_critic(model, actor: Actor, critic: Critic, init_latent_sampler,
+def train_actor_critic(model, actor: Actor, critic, init_latent_sampler,
                        plan_cfg: PlanConfig, steps: int, lr: float = 3e-4,
-                       log_every: int = 50, logger=None) -> dict[str, float]:
+                       log_every: int = 50, logger=None, target_tau: float = 0.98) -> dict[str, float]:
     """``init_latent_sampler()`` -> a batch of seed latents [B,N,enc] (e.g. encoded replay
-    grids). Runs ``steps`` actor-critic updates; world model stays frozen."""
+    grids). Runs ``steps`` actor-critic updates; world model stays frozen. Maintains an EMA
+    target critic (params only — buffers like the value bins are kept fixed)."""
+    import copy
     model.eval()
+    target_critic = copy.deepcopy(critic)
+    for p in target_critic.parameters():
+        p.requires_grad_(False)
     opt_a = torch.optim.AdamW(actor.parameters(), lr=lr)
     opt_c = torch.optim.AdamW(critic.parameters(), lr=lr)
     last: dict[str, float] = {}
     for step in range(steps):
         init = init_latent_sampler()
-        last = train_in_imagination(model, actor, critic, init, plan_cfg, opt_a, opt_c)
+        last = train_in_imagination(model, actor, critic, init, plan_cfg, opt_a, opt_c,
+                                    target_critic=target_critic)
+        with torch.no_grad():                                   # EMA update of the target critic
+            for pt, p in zip(target_critic.parameters(), critic.parameters()):
+                pt.mul_(target_tau).add_(p, alpha=1.0 - target_tau)
         if logger is not None and step % log_every == 0:
             logger.log(step, last)
     return last

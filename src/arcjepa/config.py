@@ -80,6 +80,7 @@ class WorldModelConfig:
     max_context: int = 16            # how many past steps the block-causal predictor attends to
     rollout_steps: int = 2           # multi-step rollout in the training loss (V-JEPA 2-AC uses 2)
     use_decoder: bool = True         # eval-only per-cell decoder (detached from latent)
+    batch_size: int = 0              # 0 => use train.batch_size; set smaller for the memory-heavy WM stage
 
 
 # ---------------------------------------------------------------------------
@@ -93,6 +94,8 @@ class MaskingConfig:
     target_aspect: tuple[float, float] = (0.75, 1.5)
     context_scale: tuple[float, float] = (0.85, 1.0)
     tube_mask_ratio: float = 0.9     # temporal (V-JEPA) effective ratio
+    use_tube: bool = False           # True => V-JEPA tube masking over frame clips (else spatial I-JEPA)
+    tube_len: int = 4                # clip length when use_tube (frames per JEPA sample)
 
 
 @dataclass
@@ -103,6 +106,7 @@ class TrainConfig:
     max_steps: int = 20_000
     batch_size: int = 64
     grad_clip: float = 1.0
+    weight_decay_final: float = 0.0  # >0 => cosine wd schedule weight_decay->weight_decay_final (I-JEPA 0.04->0.4)
     # EMA target encoder momentum schedule (I-JEPA 0.996->1.0; V-JEPA 0.998->1.0)
     ema_base: float = 0.998
     ema_final: float = 1.0
@@ -131,7 +135,13 @@ class PlanConfig:
     gae_lambda: float = 0.95        # lambda-return mixing (actor-critic)
     entropy_coef: float = 0.01      # actor entropy bonus
     action_cost: float = 0.01        # discourages wasted actions (mirrors RHAE)
-    intrinsic_weight: float = 1.0    # exploration drive (decays as reward signal appears)
+    intrinsic_weight: float = 1.0    # novelty exploration drive (decays as reward signal appears)
+    disagreement_weight: float = 0.0 # MC-dropout model-disagreement bonus (needs world_model.dropout>0)
+    curiosity_weight: float = 0.0    # prediction-error curiosity on real transitions (agent.observe)
+    goal_weight: float = 0.0         # self-generated goal: proximity bonus to a known level-up latent
+    value_bins: int = 0              # >0 => DreamerV3 two-hot symlog critic with this many bins
+    coord_refine_iters: int = 0      # >0 => refine MCTS ACTION6 (x,y) with a short local CEM
+    coord_refine_pop: int = 24       # population for the coordinate refinement
     max_actions_per_level: int = 200 # safety cap; real cutoff is 5x human baseline
 
 
@@ -207,11 +217,18 @@ def dev_config() -> Config:
 
 
 def full_config() -> Config:
-    """Real-run preset (cloud / Kaggle GPU)."""
+    """Large-GPU preset (e.g. A100/H100 with >40 GB). For the P100 Kaggle kernel use
+    ``configs/kaggle.yaml`` instead — this preset's token count is too heavy for 16 GB.
+    Enables the DreamerV3 critic + intrinsic refinements so they're exercised at scale."""
     c = Config()
+    c.grid.patch_size = 8                              # 64 tokens (keeps WM attention tractable)
     c.encoder = EncoderConfig(dim=512, depth=12, heads=8)
     c.predictor = PredictorConfig(dim=384, depth=6, heads=6)
-    c.world_model = WorldModelConfig(dim=512, depth=12, heads=8, max_context=16)
-    c.train.batch_size = 256
+    c.world_model = WorldModelConfig(dim=512, depth=12, heads=8, max_context=16, dropout=0.1)
+    c.train.batch_size = 128
     c.train.max_steps = 200_000
+    c.train.weight_decay_final = 0.4                  # I-JEPA wd schedule 0.05->0.4
+    c.plan.value_bins = 41                            # DreamerV3 two-hot symlog critic
+    c.plan.disagreement_weight = 0.1                  # needs world_model.dropout>0 (set above)
+    c.plan.goal_weight = 0.5
     return c

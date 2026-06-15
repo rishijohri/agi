@@ -2,8 +2,9 @@
 
     python scripts/pretrain_jepa.py --config configs/dev.yaml
 
-With no --data, trains on the synthetic-grid fallback (sanity check). Wire a real data
-iterator (replay buffer / procedural generator) for actual pretraining.
+Pass --data (a replay buffer of real ARC-AGI-3 + procedural trajectories) for actual
+pretraining. With no --data you must explicitly pass --allow-synthetic to run a no-data
+sanity check on random grids (NOT real training); otherwise this errors out.
 """
 from __future__ import annotations
 
@@ -32,7 +33,9 @@ def _frame_iter(buf, cfg):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default=None, help="YAML config; defaults to dev_config()")
-    ap.add_argument("--data", default=None, help="replay buffer .pt (else synthetic-grid fallback)")
+    ap.add_argument("--data", default=None, help="replay buffer .pt (real + procedural trajectories)")
+    ap.add_argument("--allow-synthetic", action="store_true",
+                    help="run a no-data sanity check on random grids (NOT real training)")
     ap.add_argument("--run-dir", default="runs/jepa")
     args = ap.parse_args()
 
@@ -46,7 +49,10 @@ def main() -> None:
             buf = pickle.load(f)
         print(f"loaded {len(buf)} transitions from {args.data}")
         data_iter = _frame_iter(buf, cfg)
-    model = pretrain(cfg, data_iter=data_iter, run_dir=args.run_dir)
+    elif args.allow_synthetic:
+        print("⚠️  no --data: SANITY RUN on random grids — this is NOT real pretraining.")
+    model = pretrain(cfg, data_iter=data_iter, run_dir=args.run_dir,
+                     allow_synthetic_fallback=args.allow_synthetic)
 
     import os
     os.makedirs(cfg.train.ckpt_dir, exist_ok=True)

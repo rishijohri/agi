@@ -78,12 +78,18 @@ class MCTSPlanner:
         return cands
 
     @torch.no_grad()
-    def plan(self, grid: torch.Tensor) -> Action:
-        """grid int64 [1,H,W] -> next Action chosen by most-visited root child."""
+    def plan(self, grid: torch.Tensor, available: tuple[int, ...] | None = None) -> Action:
+        """grid int64 [1,H,W] -> next Action chosen by most-visited root child.
+
+        ``available`` restricts the tree's action set to the kinds the env reports as legal."""
+        cands = self.candidates
+        if available:
+            avail = set(available)
+            cands = [c for c in self.candidates if c[0] in avail] or self.candidates
         root = _Node(prior=1.0)
         root.latent = self.model.encode(grid)[0]            # [N, enc]
         mm = _MinMax()
-        self._expand(root)
+        self._expand(root, cands)
 
         for _ in range(max(1, self.cfg.mcts_simulations)):
             node, path = root, [root]
@@ -96,7 +102,7 @@ class MCTSPlanner:
                 node.latent = self._transition(parent.latent, node.action)
                 node.reward = float(self.model.heads(
                     self.model.pool(node.latent.unsqueeze(0)))["reward"][0])
-            value = self._expand(node)
+            value = self._expand(node, cands)
             for n in reversed(path):                        # backup with reward bootstrapping
                 n.visit += 1
                 n.value_sum += value
@@ -105,7 +111,32 @@ class MCTSPlanner:
 
         best = max(root.children.values(), key=lambda c: c.visit)
         kind, x, y = best.action
+        if x >= 0 and self.cfg.coord_refine_iters > 0:        # refine the coarse click cell (P4)
+            x, y = self._refine_click(root.latent, kind, x, y)
         return Action(kind=kind, x=x, y=y) if x >= 0 else Action(kind=kind)
+
+    @torch.no_grad()
+    def _refine_click(self, latent: torch.Tensor, kind: int, x0: int, y0: int) -> tuple[int, int]:
+        """Local CEM over (x,y) around the chosen macro-cell, scored by reward + discounted value."""
+        N, enc = latent.shape
+        P = self.cfg.coord_refine_pop
+        R = self.action_cfg.coord_range
+        mean = torch.tensor([float(x0), float(y0)], device=latent.device)
+        std = torch.full((2,), R / 8.0, device=latent.device)
+        best, best_score = (x0, y0), -float("inf")
+        for _ in range(self.cfg.coord_refine_iters):
+            coords = (mean + std * torch.randn(P, 2, device=latent.device)).clamp(0, R - 1).round().long()
+            k = torch.full((P,), kind, device=latent.device)
+            nxt = self.model.step_latent(latent.unsqueeze(0).expand(P, N, enc), k, coords)
+            out = self.model.heads(self.model.pool(nxt))
+            score = out["reward"] + self.gamma * out["value"]          # [P]
+            elite = score.topk(min(8, P)).indices
+            mean = coords[elite].float().mean(0)
+            std = coords[elite].float().std(0).clamp(min=1.0)
+            bi = int(score.argmax())
+            if float(score[bi]) > best_score:
+                best_score, best = float(score[bi]), (int(coords[bi, 0]), int(coords[bi, 1]))
+        return best
 
     def _transition(self, latent: torch.Tensor, action: tuple[int, int, int]) -> torch.Tensor:
         kind, x, y = action
@@ -113,17 +144,18 @@ class MCTSPlanner:
         xy = torch.tensor([[x, y]], device=latent.device)
         return self.model.step_latent(latent.unsqueeze(0), k, xy)[0]
 
-    def _expand(self, node: _Node) -> float:
+    def _expand(self, node: _Node, candidates=None) -> float:
+        candidates = candidates if candidates is not None else self.candidates
         out = self.model.heads(self.model.pool(node.latent.unsqueeze(0)))
         probs = torch.softmax(out["policy_logits"][0], dim=-1)
         click_index = self.action_cfg.num_simple_actions + int(self.action_cfg.has_undo)
-        n_click = sum(1 for c in self.candidates if c[0] == click_index) or 1
+        n_click = sum(1 for c in candidates if c[0] == click_index) or 1
         raw = []
-        for (kind, _, _) in self.candidates:
+        for (kind, _, _) in candidates:
             p = probs[kind].item()
             raw.append(p / n_click if kind == click_index else p)
         z = sum(raw) or 1.0
-        for idx, (cand, pr) in enumerate(zip(self.candidates, raw)):
+        for idx, (cand, pr) in enumerate(zip(candidates, raw)):
             node.children[idx] = _Node(prior=pr / z, action=cand)
         node.expanded = True
         return float(out["value"][0])
