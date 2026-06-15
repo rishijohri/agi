@@ -160,10 +160,12 @@ def _imagine_states(model, actor: Actor, init_latent: torch.Tensor, horizon: int
 
 def train_in_imagination(model, actor: Actor, critic, init_latent: torch.Tensor,
                          plan_cfg: PlanConfig, opt_actor: torch.optim.Optimizer,
-                         opt_critic: torch.optim.Optimizer, target_critic=None) -> dict[str, float]:
+                         opt_critic: torch.optim.Optimizer, target_critic=None,
+                         bc=None) -> dict[str, float]:
     """One actor-critic update from imagined rollouts seeded at ``init_latent`` [B,N,enc].
     ``target_critic`` (an EMA copy) provides the bootstrap value (DreamerV3 stability); ``critic``
-    may be scalar (MSE) or two-hot symlog (CE) — both expose ``.value`` and ``.loss``."""
+    may be scalar (MSE) or two-hot symlog (CE). ``bc=(real_kind,real_xy)`` adds a behavior-cloning
+    term that grounds the actor in real data actions at the seed states (Finding 3b)."""
     H = plan_cfg.horizon
     pooled_states, rewards, conts, final_pooled = _imagine_states(model, actor, init_latent, H)
     tcrit = target_critic if target_critic is not None else critic
@@ -188,35 +190,71 @@ def train_in_imagination(model, actor: Actor, critic, init_latent: torch.Tensor,
         baseline = critic.value(pooled_states)
     advantage = (targets - baseline)
     actor_loss = -(logp * advantage).mean() - plan_cfg.entropy_coef * ent.mean()
+    bc_val = 0.0
+    if bc is not None and getattr(plan_cfg, "bc_weight", 0.0) > 0:
+        bc_kind, bc_xy = bc
+        init_pooled = model.pool(init_latent).detach()     # BC trains the actor, not the world model
+        kdist, cdist = actor.distributions(init_pooled)
+        bc_loss = -kdist.log_prob(bc_kind).mean()
+        click = bc_kind == actor.click_index
+        if click.any():                                    # also clone the click coordinates
+            bc_loss = bc_loss + (-(cdist.log_prob(bc_xy.float()).sum(-1))[click]).mean()
+        actor_loss = actor_loss + plan_cfg.bc_weight * bc_loss
+        bc_val = float(bc_loss.detach())
     opt_actor.zero_grad(set_to_none=True)
     actor_loss.backward()
     opt_actor.step()
 
     return {"actor_loss": float(actor_loss.detach()), "critic_loss": float(critic_loss.detach()),
             "imagined_return": float(targets.mean().detach()),
-            "entropy": float(ent.mean().detach())}
+            "entropy": float(ent.mean().detach()), "bc_loss": bc_val}
 
 
 class ACPlanner:
-    """Amortized planner: act with the trained actor in a single forward pass (cheap).
-    Same ``.plan(grid) -> Action`` interface as CEM/MCTS, so it's a drop-in for JEPAAgent."""
+    """Amortized actor used as a fast policy **prior**, optionally with a 1-step world-model
+    re-rank (V-JEPA 2-AC-style MPC, bounded latency). With ``plan.lookahead_samples <= 1`` it is a
+    single amortized sample; with K>1 the actor proposes K candidates and the world model rolls each
+    ONE step and scores by reward + γ·value (+ novelty + self-goal proximity), so inference actually
+    consults the model online. Same ``.plan(grid, available)`` interface as CEM/MCTS."""
 
     def __init__(self, model, actor: Actor, plan_cfg: PlanConfig | None = None,
                  action_cfg: ActionConfig | None = None, novelty=None):
         self.model = model
         self.actor = actor
+        self.cfg = plan_cfg
         self.novelty = novelty
+        self.goal = None                 # self-generated goal latent (pooled [enc]); set by the agent
+
+    def _mask(self, available, device):
+        if not available:
+            return None
+        A = self.actor.action.num_action_types
+        m = torch.full((A,), float("-inf"), device=device)
+        for k in available:
+            if 0 <= k < A:
+                m[k] = 0.0
+        return m
 
     @torch.no_grad()
     def plan(self, grid: torch.Tensor, available: tuple[int, ...] | None = None) -> Action:
-        pooled = self.model.pool(self.model.encode(grid))      # [1, enc]
-        mask = None
-        if available:
-            A = self.actor.action.num_action_types
-            mask = torch.full((A,), float("-inf"), device=pooled.device)
-            for k in available:
-                if 0 <= k < A:
-                    mask[k] = 0.0
+        z = self.model.encode(grid)                            # [1,N,enc]
+        pooled = self.model.pool(z)                            # [1,enc]
+        mask = self._mask(available, pooled.device)
+        K = getattr(self.cfg, "lookahead_samples", 0) if self.cfg is not None else 0
+        if K and K > 1:
+            kinds, xys, _, _ = self.actor.sample(pooled.expand(K, -1), mask=mask)   # [K],[K,2]
+            N, enc = z.shape[1], z.shape[2]
+            nxt = self.model.step_latent(z.expand(K, N, enc), kinds, xys)           # [K,N,enc]
+            npooled = self.model.pool(nxt)                                          # [K,enc]
+            out = self.model.heads(npooled)
+            score = out["reward"] + self.cfg.discount * out["value"]               # [K]
+            if self.novelty is not None and self.cfg.intrinsic_weight > 0:
+                score = score + self.cfg.intrinsic_weight * self.novelty.novelty(npooled)
+            if self.goal is not None and self.cfg.goal_weight > 0:
+                score = score - self.cfg.goal_weight * (npooled - self.goal.view(1, -1)).norm(dim=-1)
+            b = int(score.argmax())
+            k, x, y = int(kinds[b]), int(xys[b, 0]), int(xys[b, 1])
+            return Action(kind=k, x=x, y=y) if x >= 0 else Action(kind=k)
         kind, xy, _, _ = self.actor.sample(pooled, mask=mask)
         k, x, y = int(kind[0]), int(xy[0, 0]), int(xy[0, 1])
         return Action(kind=k, x=x, y=y) if x >= 0 else Action(kind=k)
@@ -225,9 +263,10 @@ class ACPlanner:
 def train_actor_critic(model, actor: Actor, critic, init_latent_sampler,
                        plan_cfg: PlanConfig, steps: int, lr: float = 3e-4,
                        log_every: int = 50, logger=None, target_tau: float = 0.98) -> dict[str, float]:
-    """``init_latent_sampler()`` -> a batch of seed latents [B,N,enc] (e.g. encoded replay
-    grids). Runs ``steps`` actor-critic updates; world model stays frozen. Maintains an EMA
-    target critic (params only — buffers like the value bins are kept fixed)."""
+    """``init_latent_sampler()`` -> either seed latents [B,N,enc], or a tuple
+    ``(latents, real_kind, real_xy)`` to also behavior-clone the actor on real actions (Finding 3b).
+    Runs ``steps`` actor-critic updates; world model stays frozen. Maintains an EMA target critic
+    (params only — buffers like the value bins are kept fixed)."""
     import copy
     model.eval()
     target_critic = copy.deepcopy(critic)
@@ -237,9 +276,13 @@ def train_actor_critic(model, actor: Actor, critic, init_latent_sampler,
     opt_c = torch.optim.AdamW(critic.parameters(), lr=lr)
     last: dict[str, float] = {}
     for step in range(steps):
-        init = init_latent_sampler()
+        sample = init_latent_sampler()
+        if isinstance(sample, tuple):
+            init, bc = sample[0], (sample[1], sample[2])
+        else:
+            init, bc = sample, None
         last = train_in_imagination(model, actor, critic, init, plan_cfg, opt_a, opt_c,
-                                    target_critic=target_critic)
+                                    target_critic=target_critic, bc=bc)
         with torch.no_grad():                                   # EMA update of the target critic
             for pt, p in zip(target_critic.parameters(), critic.parameters()):
                 pt.mul_(target_tau).add_(p, alpha=1.0 - target_tau)

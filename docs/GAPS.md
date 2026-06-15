@@ -49,6 +49,23 @@ random floor). Then download ckpts, `scripts/eval_real.py --planner ac`, and sub
 
 ---
 
+## ✅ Resolved in iteration-04 (2026-06-15) — code-review fixes to the submitted agent
+An external review found the iteration-03 submission was a bare amortized actor (act-only, no online
+model use, weak training signal). All verified TRUE; the critical ones are fixed (pytest = 62). See
+[experiments/iteration-04.md](experiments/iteration-04.md).
+- **F1 ✅** per-game **TTA + observe** now run in the submission (`JepaArcPolicy.observe` forwards to
+  the agent; `MyAgent` forms transitions; LoRA TTA every `tta.adapt_every`). The submission is adaptive.
+- **F2 ✅** `ACPlanner` does a **1-step world-model lookahead** (`plan.lookahead_samples`) — online MPC
+  at ~5–19 ms/action, not a bare actor sample.
+- **F3a ✅** the **value head is trained** on TD(λ)-returns of real rewards (was never trained).
+- **F3b ✅** the actor is **behavior-cloned on real actions** (`plan.bc_weight`), not only sparse
+  imagined reward.
+- **F4/F5 (tracked, not fixed):** tube masking is a documented simplification; `patch_size 8` is a
+  P100 memory tradeoff — re-measure decoder exactness (now that the decoder trains) before changing it.
+All enabled in `configs/kaggle.yaml`.
+
+---
+
 ## 🔴 Competition-readiness — [MOSTLY RESOLVED above; original audit kept for history]
 Everything to date *had* trained/evaluated on the **synthetic generator only**; iteration-03 fixed this.
 

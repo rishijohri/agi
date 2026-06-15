@@ -139,6 +139,8 @@ class PlanConfig:
     disagreement_weight: float = 0.0 # MC-dropout model-disagreement bonus (needs world_model.dropout>0)
     curiosity_weight: float = 0.0    # prediction-error curiosity on real transitions (agent.observe)
     goal_weight: float = 0.0         # self-generated goal: proximity bonus to a known level-up latent
+    lookahead_samples: int = 0       # >0 => ACPlanner re-ranks K actor proposals 1 step via the WM (Finding 2)
+    bc_weight: float = 0.0           # >0 => behavior-clone the AC actor toward real data actions (Finding 3b)
     value_bins: int = 0              # >0 => DreamerV3 two-hot symlog critic with this many bins
     coord_refine_iters: int = 0      # >0 => refine MCTS ACTION6 (x,y) with a short local CEM
     coord_refine_pop: int = 24       # population for the coordinate refinement
@@ -151,6 +153,7 @@ class TTAConfig:
     lora_rank: int = 8
     adapt_steps: int = 50
     adapt_lr: float = 1e-4
+    adapt_every: int = 0             # >0 => run per-game LoRA TTA every N actions during play/submission
     time_budget_s: float = 0.0       # 0 => no cap (set under the Kaggle submission runtime limit)
 
 

@@ -8,11 +8,13 @@ This document explains the **chosen, implemented** architecture and, for every c
 > actions as possible. A JEPA world model lets the agent "think" (plan/simulate) for free in
 > latent space and spend its scarce, penalized real actions wisely — then adapt per-game.**
 
-> **Status (iteration-03):** this design is implemented against the **real** ARC-AGI-3 SDK
-> (`arc_agi` + `arcengine`, installed from the competition wheels) — it plays the **25 real public
-> games** offline, scores with the **SDK's own calculator**, and submits through the official
-> **ARC-AGI-3-Agents gateway**. The procedural generator is now a *pretraining-volume supplement*,
-> not the only data. See [experiments/iteration-03.md](experiments/iteration-03.md) and [GAPS.md](GAPS.md).
+> **Status (iteration-04):** implemented against the **real** ARC-AGI-3 SDK (`arc_agi` + `arcengine`
+> from the competition wheels) — plays the **25 real public games** offline, scores with the **SDK's
+> own calculator**, and submits through the official **ARC-AGI-3-Agents gateway**. The procedural
+> generator is a *pretraining-volume supplement*, not the only data. Iteration-04 (after a code
+> review) made the *submitted* agent a real adaptive planner: online 1-step world-model lookahead +
+> per-game **TTA** + a value-grounded, behavior-cloned actor (not a bare amortized policy). See
+> [experiments/iteration-04.md](experiments/iteration-04.md), [iteration-03.md](experiments/iteration-03.md), [GAPS.md](GAPS.md).
 
 ---
 
@@ -160,9 +162,9 @@ environment** — that is the RHAE lever (R1).
 
 ### 4.5 Prediction heads — `models/heads.py`
 - **What:** five heads on the pooled latent — **reward** (Δ`levels_completed`), **value**
-  (bootstrapped return), **termination** (`WIN`/`GAME_OVER`), **action-effect** (will this action
-  change the frame?), and **policy** (a prior over action types, trained by behavior-cloning the
-  exploration data).
+  (trained on **TD(λ)-returns of the real rewards**, MuZero/Dreamer-style — used by the planners'
+  lookahead/search), **termination** (`WIN`/`GAME_OVER`), **action-effect** (will this action change
+  the frame?), and **policy** (a prior over action types, behavior-cloning the exploration data).
 - **Grounded in:** Dreamer/MuZero heads; the action-effect head is the StochasticGoose insight (the
   strongest ARC-AGI-3 preview agent predicted *which actions change the frame*).
 - **ARC tie (R3/R4/R5):** with **no goal given (R3)**, the reward/value heads *are* the inferred
@@ -182,10 +184,14 @@ an illegal (no-op) action would waste a turn, which squared action-efficiency pu
   The 4096-coordinate click is coarsened to a `click_grid × click_grid` macro-set, then the chosen
   cell's `(x,y)` is **refined by a short local CEM** (`plan.coord_refine_iters`).
 - **Imagination Actor-Critic** (`planning/actor_critic.py`): a DreamerV3-style policy + critic
-  trained on imagined rollouts (λ-returns, REINFORCE + entropy) with a **two-hot symlog critic** and
-  an **EMA target critic** (`plan.value_bins`); acting is a single forward pass (`ACPlanner`).
-  **This is the submission planner** — measured at **~9 ms/action** vs CEM's **~16.7 s/action**, the
-  only option that fits the runtime budget; CEM/MCTS are for offline / high-stakes use.
+  trained on imagined rollouts (λ-returns, REINFORCE + entropy) with a **two-hot symlog critic** +
+  **EMA target critic** (`plan.value_bins`), and **behavior-cloned on real data actions**
+  (`plan.bc_weight`) so it isn't trained purely on sparse imagined reward. **This is the submission
+  planner**, used as a fast prior: at inference it proposes K candidates and a **bounded 1-step
+  world-model re-rank** (`plan.lookahead_samples`) scores each by `reward + γ·value (+ novelty +
+  self-goal)` and executes the best — online MPC (V-JEPA 2-AC style) at **~5–19 ms/action** vs full
+  CEM's **~16.7 s/action**. So the submitted agent does consult the world model online, within budget;
+  full CEM/MCTS remain for offline / high-stakes use.
 - **Grounded in:** V-JEPA 2-AC planning (CEM/MPC), MuZero (MCTS), DreamerV3 (actor-critic, two-hot/symlog).
 - **ARC tie (R1/R5/R6):** this is where "free thinking" is cashed in for "few actions." More
   simulation → better single real action. The latency-vs-RHAE trade is explicit (R6): spend compute
@@ -307,8 +313,10 @@ flowchart LR
   (trained world model + the fast AC planner) — is launched by `main.py --agent myagent` against the
   local **gateway** serving the private games; the gateway plays each game and writes the official
   score to `submission.parquet`. `notebooks/kaggle_submission.py` stages this (install SDK from the
-  bundled wheels, copy the agent in, run). Every emitted action counts toward RHAE; every imagined
-  rollout is free.
+  bundled wheels, copy the agent in, run). The submission is **adaptive, not act-only**: `MyAgent`
+  forms the real `(prev, action, next)` transition each step and calls `observe`, so the policy
+  updates novelty / self-goal and runs **per-game LoRA TTA** every `tta.adapt_every` actions. Every
+  emitted action counts toward RHAE; every imagined rollout is free.
 
 Training data combines two sources: **(a) real ARC-AGI-3 public games** — the 25 environments run
 offline through the SDK (`collect_trajectories.py --env arc`), the on-distribution signal; and

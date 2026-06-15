@@ -40,3 +40,14 @@ plan:
   disagreement_weight: 0.1  # iter-03b: MC-dropout exploration bonus (used by the agent at eval/submit)
   goal_weight: 0.5          # iter-03b: self-generated goal proximity
   coord_refine_iters: 2     # iter-03b: refine MCTS ACTION6 (x,y) with a short local CEM
+  lookahead_samples: 8      # iter-04 (F2): ACPlanner re-ranks 8 actor proposals 1 step via the WM
+  bc_weight: 0.5            # iter-04 (F3b): behavior-clone the AC actor on real data actions
+
+# iter-04 (F1): per-game LoRA test-time adaptation active during eval/submission (TTT, the
+# generalization closer). Carried in the saved checkpoint config -> used by JepaArcPolicy/eval_real.
+tta:
+  enabled: true
+  lora_rank: 8
+  adapt_steps: 8            # small: online within the runtime budget
+  adapt_lr: 0.0001
+  adapt_every: 16           # run TTA every 16 actions per game

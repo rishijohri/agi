@@ -72,6 +72,7 @@ class MyAgent(Agent):
         super().__init__(*args, **kwargs)
         self._t0 = time.time()
         self._gid = self.game_id
+        self._prev = None        # (prev_grid, action_id, x, y, levels) for forming transitions
         POLICY.reset(self.game_id)
 
     def is_done(self, frames, latest_frame) -> bool:
@@ -85,17 +86,28 @@ class MyAgent(Agent):
             if self._gid != self.game_id:        # new game in the swarm -> reset per-game state
                 POLICY.reset(self.game_id)
                 self._gid = self.game_id
+                self._prev = None
+            grid = np.array(latest_frame.frame)
+            # close the loop on the previous action: feed the real transition to the policy
+            # (novelty / self-goal / TTA buffer) and let it run per-game TTA periodically.
+            if self._prev is not None:
+                pg, paid, px, py, plevels = self._prev
+                reward = float(int(latest_frame.levels_completed) - plevels)
+                done = latest_frame.state in (GameState.WIN, GameState.GAME_OVER)
+                allow_adapt = (time.time() - self._t0) < (_TIME_LIMIT_S - 120)
+                POLICY.observe(pg, paid, px, py, grid, reward, done, allow_adapt=allow_adapt)
             if latest_frame.state in (GameState.NOT_PLAYED, GameState.GAME_OVER):
+                self._prev = None
                 action = GameAction.RESET
                 action.reasoning = "start / restart game"
                 return action
-            grid = np.array(latest_frame.frame)
             avail = getattr(latest_frame, "available_actions", None)
             aid, x, y = POLICY.act(grid, avail, int(latest_frame.levels_completed))
+            self._prev = (grid, aid, x, y, int(latest_frame.levels_completed))
             action = GameAction.from_id(aid)
             if aid == 6 and x is not None:
                 action.set_data({"x": int(x), "y": int(y)})
-            action.reasoning = f"jepa-ac:{action.name}"
+            action.reasoning = f"jepa:{action.name}"
             return action
         except Exception as e:        # robustness guard (keep the run alive), not a score fallback
             traceback.print_exc()

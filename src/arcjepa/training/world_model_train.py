@@ -19,6 +19,19 @@ from .ema import update_ema, ema_momentum
 from .schedule import lr_at, apply_lr
 
 
+def _lambda_returns(reward: torch.Tensor, value: torch.Tensor, cont: torch.Tensor,
+                    gamma: float, lam: float) -> torch.Tensor:
+    """TD(λ) value targets [B,T] from REAL rewards bootstrapped by the value's own estimates."""
+    T = reward.shape[1]
+    out = torch.zeros_like(reward)
+    future = value[:, -1]
+    for t in reversed(range(T)):
+        nv = value[:, t + 1] if t + 1 < T else value[:, -1]
+        future = reward[:, t] + gamma * cont[:, t] * ((1 - lam) * nv + lam * future)
+        out[:, t] = future
+    return out
+
+
 def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Config,
                      optimizer: torch.optim.Optimizer, step: int) -> dict[str, float]:
     model.train()
@@ -61,6 +74,14 @@ def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Con
     policy_loss = F.cross_entropy(
         heads_z["policy_logits"].reshape(B * T, -1), kind.reshape(B * T))
 
+    # value head: regress V(s_t) to TD(λ)-returns of the REAL rewards (MuZero/Dreamer). It was
+    # previously never trained yet CEM/MCTS query it — grounding it makes planning real (Finding 3a).
+    val = heads_z["value"]                                       # [B,T] = V(s_t)
+    with torch.no_grad():
+        val_target = _lambda_returns(batch["reward"], val, 1.0 - batch["done"],
+                                     cfg.plan.discount, cfg.plan.gae_lambda)
+    value_loss = F.l1_loss(val, val_target)
+
     # eval-only decoder: DETACHED per-cell cross-entropy. Trains only the decoder (no gradient
     # into the latent), turning per_cell_exact into a real latent-quality probe (GAPS A4).
     dec_loss = torch.zeros((), device=grids.device)
@@ -70,7 +91,8 @@ def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Con
         dec_loss = F.cross_entropy(cell_logits.permute(0, 3, 1, 2),
                                    grids.reshape(B * T, *grids.shape[2:]))
 
-    total = (tf_loss + roll_loss + reward_loss + term_loss + eff_loss + policy_loss + dec_loss)
+    total = (tf_loss + roll_loss + reward_loss + term_loss + eff_loss + policy_loss
+             + value_loss + dec_loss)
     optimizer.zero_grad(set_to_none=True)
     total.backward()
     torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.train.grad_clip)
@@ -81,7 +103,7 @@ def world_model_step(model: WorldModel, batch: dict[str, torch.Tensor], cfg: Con
     return {"tf_loss": float(tf_loss.detach()), "roll_loss": float(roll_loss.detach()),
             "reward_loss": float(reward_loss.detach()), "term_loss": float(term_loss.detach()),
             "effect_loss": float(eff_loss.detach()), "policy_loss": float(policy_loss.detach()),
-            "decoder_loss": float(dec_loss.detach())}
+            "value_loss": float(value_loss.detach()), "decoder_loss": float(dec_loss.detach())}
 
 
 def _synthetic_sequence_batch(cfg: Config, rng: np.random.Generator,

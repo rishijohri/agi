@@ -57,9 +57,12 @@ class JepaArcPolicy:
         self._click_index = a.num_simple_actions + int(a.has_undo)   # internal kind for ACTION6
         self._action7_index = a.num_simple_actions                   # internal kind for ACTION7
         self._num_colors = self.cfg.grid.num_colors
+        self.adapt_every = int(self.cfg.tta.adapt_every) if self.cfg.tta.enabled else 0
+        self._steps = 0
 
     def reset(self, game_id: str) -> None:
         self.agent.reset(game_id)
+        self._steps = 0
 
     # --- id <-> kind mapping (mirrors env/arc_env.py) -----------------------
     def _ids_to_kinds(self, available_ids) -> tuple[int, ...]:
@@ -81,6 +84,13 @@ class JepaArcPolicy:
             return 7, None, None
         return int(action.kind) + 1, None, None      # kinds 0..4 -> ACTION1..5
 
+    def _id_to_kind(self, action_id: int) -> int:
+        if action_id == 6:
+            return self._click_index
+        if action_id == 7:
+            return self._action7_index
+        return int(action_id) - 1                     # ACTION1..5 -> kinds 0..4
+
     # --- decision -----------------------------------------------------------
     def act(self, grid: np.ndarray, available_ids, levels_completed: int = 0,
             state: str = "NOT_FINISHED") -> tuple[int, int | None, int | None]:
@@ -95,7 +105,28 @@ class JepaArcPolicy:
         action = self.agent.act(frame)
         return self._kind_to_id(action)
 
-    def observe(self, grid, action_id, next_grid, reward, done) -> None:
-        """Optional: feed the novelty memory / TTA buffer (mirrors run loop's observe)."""
-        # The submission keeps it simple (act-only); novelty/TTA can be wired here later.
-        return None
+    def observe(self, prev_grid, action_id: int, x, y, next_grid, reward: float,
+                done: bool, allow_adapt: bool = True) -> None:
+        """Feed the real transition into the inner agent (novelty / self-goal / TTA buffer) and run
+        per-game LoRA test-time adaptation every ``tta.adapt_every`` actions — the generalization
+        mechanism (TTT, Akyürek 2025). This is what makes the submission *adaptive*, not act-only."""
+        from ..env.types import Frame, Action, Transition, GameState
+        pg = np.asarray(prev_grid, dtype=np.int64)
+        ng = np.asarray(next_grid, dtype=np.int64)
+        if pg.ndim == 3:
+            pg = pg[-1]
+        if ng.ndim == 3:
+            ng = ng[-1]
+        np.clip(pg, 0, self._num_colors - 1, out=pg)
+        np.clip(ng, 0, self._num_colors - 1, out=ng)
+        kind = self._id_to_kind(action_id)
+        act = Action(kind=kind, x=int(x), y=int(y)) if action_id == 6 and x is not None \
+            else Action(kind=kind)
+        tr = Transition(
+            frame=Frame(grid=pg), action=act,
+            next_frame=Frame(grid=ng, state=GameState.WIN if done else GameState.NOT_FINISHED),
+            reward=float(reward), done=bool(done), changed=not np.array_equal(pg, ng))
+        self.agent.observe(tr)
+        self._steps += 1
+        if allow_adapt and self.adapt_every > 0 and self._steps % self.adapt_every == 0:
+            self.agent.adapt()

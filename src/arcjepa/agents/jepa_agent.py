@@ -32,7 +32,7 @@ class JEPAAgent(Agent):
         self.novelty = NoveltyMemory(cfg.encoder.dim, device=str(device))
         if planner == "ac":
             actor = (actor or Actor(cfg.encoder.dim, cfg.action)).to(device)
-            self.planner = ACPlanner(self.model, actor)
+            self.planner = ACPlanner(self.model, actor, cfg.plan, cfg.action, self.novelty)
         else:
             self.planner = {"cem": CEMPlanner, "mcts": MCTSPlanner}[planner](
                 self.model, cfg.plan, cfg.action, self.novelty)

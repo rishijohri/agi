@@ -241,12 +241,13 @@ def main() -> None:
             model.load_state_dict(load_checkpoint(wm_path)["model"], strict=False)
         actor = Actor(cfg.encoder.dim, cfg.action).to(device)
         critic = build_critic(cfg.encoder.dim, cfg.plan).to(device)   # two-hot symlog if plan.value_bins>0
-        frames = buf.all_frames()
 
         def ac_sampler():
-            idx = rng.integers(0, len(frames), size=min(32, cfg.train.batch_size))
+            # seed imagination from real frames AND return their real actions for BC (Finding 3b)
+            b = buf.sample_sequences(min(32, cfg.train.batch_size), 1, rng)
             with torch.no_grad():
-                return model.encode(torch.as_tensor(frames[idx]).to(device))
+                init = model.encode(b["grids"][:, 0].to(device))
+            return init, b["action_kind"][:, 0].to(device), b["action_xy"][:, 0].to(device)
 
         logger = Logger(os.path.join(args.out_dir, "ac"), use_wandb=args.wandb,
                         config=cfg.to_dict())
