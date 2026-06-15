@@ -8,19 +8,30 @@ This document explains the **chosen, implemented** architecture and, for every c
 > actions as possible. A JEPA world model lets the agent "think" (plan/simulate) for free in
 > latent space and spend its scarce, penalized real actions wisely — then adapt per-game.**
 
+> **Status (iteration-03):** this design is implemented against the **real** ARC-AGI-3 SDK
+> (`arc_agi` + `arcengine`, installed from the competition wheels) — it plays the **25 real public
+> games** offline, scores with the **SDK's own calculator**, and submits through the official
+> **ARC-AGI-3-Agents gateway**. The procedural generator is now a *pretraining-volume supplement*,
+> not the only data. See [experiments/iteration-03.md](experiments/iteration-03.md) and [GAPS.md](GAPS.md).
+
 ---
 
 ## 1. What the competition demands (the requirements the architecture must satisfy)
 
 ARC-AGI-3 is the **Interactive Reasoning Benchmark**: turn-based grid "games" (64×64, 16 colors),
 **no instructions**, where an agent must explore, infer the goal, model the dynamics, and act. The
-score is **RHAE**:
+score is **RHAE-based**, and — verified against the real SDK — is computed by
+`arc_agi.scorecard.EnvironmentScoreCalculator`:
 
 ```
-level_score = min(human_baseline_actions / agent_actions, 1.0) ** 2      # efficiency, SQUARED
-game_score  = Σ_L (L · level_score_L) / Σ_L L
-total_score = mean over games
+level_score = min((human_baseline_actions / agent_actions) ** 2 · 100, 115)   # 100 = human parity; capped 115
+game_score  = Σ_L (L · level_score_L) / Σ_L L          # later levels weighted more; 0 if level not completed
+total_score = mean over games (best run per game)
 ```
+
+Note this is **not clamped at 1.0** (beating the human baseline scores above 100, up to 115) — so we
+score with the SDK itself, never a re-derivation (§6). Action efficiency is still **squared**, so
+over-exploration is punished hard.
 
 Reading the rules backwards gives us a concrete requirements list — the architecture is designed
 against exactly these:
@@ -114,9 +125,10 @@ environment** — that is the RHAE lever (R1).
 - **What:** embeds each cell's color index (16 + pad), patchifies into `patch×patch` tokens, adds
   2-D positional embeddings, plus a `[STATE]` summary token.
 - **Grounded in:** ViT patch embedding, adapted from continuous RGB to a **categorical palette**.
-- **ARC tie (R2/R5):** fine patches (default 4 → 256 tokens) preserve single-cell objects and give
-  the per-cell resolution that the `ACTION6` click needs; the discrete embedding matches ARC's
-  exact-color semantics (and enables exact-match metrics).
+- **ARC tie (R2/R5):** fine patches (dataclass default 4 → 256 tokens) preserve single-cell objects
+  and give the per-cell resolution that the `ACTION6` click needs; the discrete embedding matches ARC's
+  exact-color semantics (and enables exact-match metrics). The P100 `configs/kaggle.yaml` uses
+  `patch_size 8` (64 tokens) to keep world-model attention within 16 GB (no flash-attention on P100).
 
 ### 4.2 Encoder + EMA target — `models/encoder.py`, `training/ema.py`
 - **What:** a pre-norm ViT (`GridEncoder`). A **target encoder** is an exponential-moving-average
@@ -158,27 +170,33 @@ environment** — that is the RHAE lever (R1).
   policy head focuses tree search on plausible actions in the big action space (R5).
 
 ### 4.6 Control — `planning/`
-Three interchangeable controllers, all exposing `.plan(grid) -> Action`, all operating **in
-imagination**:
-- **CEM-MPC** (`planning/cem_mpc.py`): samples action sequences (categorical over action *types* +
-  Gaussian over click `(x,y)`), imagines rollouts, scores by `discounted reward + value + intrinsic
-  novelty`, keeps elites, refits, executes the **first** action, replans. Handles the mixed action
-  space natively.
+Three interchangeable controllers, all exposing `.plan(grid, available=None) -> Action`, all
+operating **in imagination**. Every planner **masks to the frame's `available_actions`** — emitting
+an illegal (no-op) action would waste a turn, which squared action-efficiency punishes hard.
+- **CEM-MPC** (`planning/cem_mpc.py`): samples action sequences (categorical over legal action
+  *types* + Gaussian over click `(x,y)`), imagines rollouts, scores by `discounted reward + value +
+  intrinsic novelty (+ optional disagreement + self-goal proximity)`, keeps elites, refits, executes
+  the **first** action, replans. Handles the mixed action space natively.
 - **MCTS** (`planning/mcts.py`): MuZero-style PUCT search in latent space; expands children via
   `step_latent`, evaluates leaves with the value/policy heads, backs up reward-bootstrapped returns.
-  The 4096-coordinate click is coarsened to a `click_grid × click_grid` set of macro-actions so the
-  tree stays discrete.
-- **Imagination Actor-Critic** (`planning/actor_critic.py`): a Dreamer-style policy+critic trained
-  on imagined rollouts (λ-returns, REINFORCE + entropy), so acting is a single forward pass
-  (`ACPlanner`). Cheap enough to use everywhere; reserve MCTS for high-stakes decisions.
-- **Grounded in:** V-JEPA 2-AC planning (CEM/MPC), MuZero (MCTS), DreamerV3 (actor-critic).
+  The 4096-coordinate click is coarsened to a `click_grid × click_grid` macro-set, then the chosen
+  cell's `(x,y)` is **refined by a short local CEM** (`plan.coord_refine_iters`).
+- **Imagination Actor-Critic** (`planning/actor_critic.py`): a DreamerV3-style policy + critic
+  trained on imagined rollouts (λ-returns, REINFORCE + entropy) with a **two-hot symlog critic** and
+  an **EMA target critic** (`plan.value_bins`); acting is a single forward pass (`ACPlanner`).
+  **This is the submission planner** — measured at **~9 ms/action** vs CEM's **~16.7 s/action**, the
+  only option that fits the runtime budget; CEM/MCTS are for offline / high-stakes use.
+- **Grounded in:** V-JEPA 2-AC planning (CEM/MPC), MuZero (MCTS), DreamerV3 (actor-critic, two-hot/symlog).
 - **ARC tie (R1/R5/R6):** this is where "free thinking" is cashed in for "few actions." More
   simulation → better single real action. The latency-vs-RHAE trade is explicit (R6): spend compute
-  (free) to cut penalized actions, within the runtime budget.
+  (free) to cut penalized actions, within the runtime budget — which is precisely why inference uses
+  the amortized actor.
 
 ### 4.7 Intrinsic motivation — `planning/intrinsic.py`
 - **What:** `NoveltyMemory` (distance-to-visited-latents novelty), MC-dropout **disagreement** of the
-  dynamics model, and **prediction-error curiosity** on real transitions.
+  dynamics model, and **prediction-error curiosity** on real transitions. All three are wired in:
+  novelty + disagreement (`plan.disagreement_weight`, needs `world_model.dropout>0`) score CEM
+  candidates; curiosity is computed in `JEPAAgent.observe` (`plan.curiosity_weight`).
 - **Grounded in:** curiosity / model-disagreement exploration; graph-coverage exploration that does
   well on ARC-AGI-3.
 - **ARC tie (R3/R4):** before any reward is seen, these drives make the planner seek *informative*
@@ -194,8 +212,9 @@ imagination**:
   perfect on a hidden game; a few gradient steps on *this* game's experience specialize it on the fly.
 
 ### 4.9 Decoder (eval only) — `models/decoder.py`
-- **What:** decodes a latent back to per-cell 16-way color logits. **Detached** during training so it
-  never shapes the latent.
+- **What:** decodes a latent back to per-cell 16-way color logits. Trained with a **detached** per-cell
+  cross-entropy aux loss in the world-model step (gradients reach only the decoder, never the latent),
+  so `per_cell_exact` is a real latent-quality probe rather than random.
 - **ARC tie:** gives **per-cell and whole-grid exact-match** diagnostics (ARC's native correctness
   notion) without compromising the JEPA latent objective — purely for measurement/interpretability.
 
@@ -218,9 +237,10 @@ flowchart TB
 ```
 
 1. **No goal image (R3).** Instead of minimizing distance to a goal latent, the planner **maximizes
-   predicted return** from the value/reward heads. After the agent first solves a level, the winning
-   terminal latent can serve as a **self-generated goal** for efficient replanning on retries/similar
-   levels — recovering the goal-conditioned formulation when a goal becomes known.
+   predicted return** from the value/reward heads. This is now closed both ways: `JEPAAgent.observe`
+   stores the latent of a **level-completing frame as a self-generated goal**, and the CEM planner
+   adds a goal-proximity bonus (`plan.goal_weight`) — recovering the goal-conditioned formulation once
+   a winning state is known.
 2. **Discrete + huge action space (R5).** Tree search runs over the small discrete set; `ACTION6`'s
    4096 coordinates are coarsened to a `click_grid²` macro-action set, with a coordinate-proposal/CEM
    refinement for fine placement. CEM handles the mixed space as categorical(type) × Gaussian(x,y).
@@ -243,10 +263,16 @@ pillar to that objective:
 | No goal / sparse reward (R3/R4) | Reward/value heads as inferred objective; intrinsic motivation + action-effect head for exploration |
 | Offline, GPU, runtime cap (R6) | Pretrain offline (no internet at eval); amortized actor-critic for cheap inference; latency-vs-RHAE Pareto; small P100-fit config |
 
-**The generalization gap is the number that matters most.** The ARC-AGI-3 preview showed agents
-collapsing from ~12% on public games to ~0.25% on the hidden set. So `metric(seen) − metric(unseen)`
-is tracked directly (`metrics/agent.py::generalization_gap`, `evaluation.py::generalization_gap_report`,
-using the `eval_ood` held-out family), and the synthetic generator + TTA exist specifically to shrink it.
+**The score is measured for real, not re-derived.** `scripts/eval_real.py` plays all 25 real public
+games continuously (`agents/base_agent.py::run_game`) and reports the **official SDK score**
+(`metrics/official_score.py` → `arc_agi.scorecard.EnvironmentScoreCalculator`). The hand-rolled
+`metrics/agent.py::rhae_*` and the synthetic-family generalization gap
+(`evaluation.py::generalization_gap_report`, `eval_ood` held-out family) are kept only as *labelled
+approximations / proxies* on procedural data. First real numbers: random baseline **0.351**, an early
+real-data-trained AC model **0.089** (RHAE²·100 over 25 games) — the model needs the full GPU run to
+clear the floor. **The generalization gap stays the design driver** (the preview showed agents
+collapse from ~12% public to ~0.25% hidden), which is why the procedural generator, real-game training,
+and per-game TTA all exist.
 
 ---
 
@@ -255,34 +281,41 @@ using the `eval_ood` held-out family), and the synthetic generator + TTA exist s
 ```mermaid
 flowchart LR
   subgraph Offline["Offline (uncapped compute - Kaggle GPU / local)"]
-    C1["collect synthetic trajectories"] --> C2["JEPA pretrain encoder"]
+    C1["collect REAL (offline SDK) + procedural trajectories"] --> C2["JEPA pretrain encoder"]
     C2 --> C3["train action-conditioned world model"]
     C3 --> C4["train imagination actor-critic"]
     C4 --> W[("weights: jepa.pt / world_model.pt / actor_critic.pt")]
   end
   W --> SUB
-  subgraph Online["Scored submission (OFFLINE, runtime-capped)"]
-    SUB["load weights"] --> L{"for each hidden game/level"}
-    L --> ACT["encode, plan in latent, emit 1 action"]
-    ACT --> OBS["observe next frame"]
+  subgraph Online["Scored submission (ARC-AGI-3-Agents gateway, OFFLINE, runtime-capped)"]
+    SUB["MyAgent loads weights (JepaArcPolicy)"] --> GW["main.py --agent myagent vs gateway:8001"]
+    GW --> L{"per hidden game"}
+    L --> ACT["encode, AC-plan in latent, emit 1 action"]
+    ACT --> OBS["gateway returns next frame + tracks score"]
     OBS --> TTA["periodic per-game LoRA TTA"]
     TTA --> L
   end
 ```
 
 - **Offline (no compute cap, per the rules):** one command — `scripts/train_all.py` — runs
-  collect → JEPA → world-model → actor-critic with checkpointing + metrics. It runs locally or, via
-  `scripts/kaggle_launch.py`, **headlessly on Kaggle GPU** (live W&B, auto-downloaded checkpoints;
-  see [kaggle/README.md](../kaggle/README.md)).
-- **Online (scored, offline, runtime-capped):** `notebooks/kaggle_submission.py` loads the weights
-  and runs `JEPAAgent` against the hidden games, adapting per game within the budget. Every emitted
-  action counts toward RHAE; every imagined rollout is free.
+  collect → JEPA → world-model → actor-critic with checkpointing + metrics, training on **real
+  public-game trajectories** (collected offline with the SDK, shipped via `--extra-data` / `--arc-reps`)
+  **mixed with procedural** data for volume. It runs locally or, via `scripts/kaggle_launch.py`,
+  **headlessly on Kaggle GPU** (live W&B, auto-downloaded checkpoints; see [kaggle/README.md](../kaggle/README.md)).
+- **Online (scored, offline, runtime-capped):** the submission runs the official **ARC-AGI-3-Agents**
+  framework. `notebooks/my_agent.py` — a `MyAgent(Agent)` wrapping `arcjepa.submission.JepaArcPolicy`
+  (trained world model + the fast AC planner) — is launched by `main.py --agent myagent` against the
+  local **gateway** serving the private games; the gateway plays each game and writes the official
+  score to `submission.parquet`. `notebooks/kaggle_submission.py` stages this (install SDK from the
+  bundled wheels, copy the agent in, run). Every emitted action counts toward RHAE; every imagined
+  rollout is free.
 
-Training data is the make-or-break: only a few public games exist, so we **procedurally generate** a
-diverse distribution of ARC-AGI-3-like games (`env/synthetic.py`: navigation, collection, pushing,
-key-door, gravity, coordinate-toggle) with **oracle solvers** that double as synthetic "human
-baselines" for offline RHAE, and a **train / eval-IID / eval-OOD** split for honest generalization
-measurement.
+Training data combines two sources: **(a) real ARC-AGI-3 public games** — the 25 environments run
+offline through the SDK (`collect_trajectories.py --env arc`), the on-distribution signal; and
+**(b) a procedural generator** (`env/synthetic.py`: navigation, collection, pushing, key-door,
+gravity, coordinate-toggle) for **volume**, with **oracle solvers** that double as synthetic "human
+baselines" and a **train / eval-IID / eval-OOD** split for honest generalization measurement. The two
+are merged in the replay buffer (`ReplayBuffer.merge`) before pretraining.
 
 ---
 
@@ -295,10 +328,13 @@ Every phase has a measurable gate ([PLAN §5](../PLAN.md)); each maps to an RHAE
 - **World-model quality (R1):** 1-step latent error, **open-loop rollout error vs horizon**
   (how far imagination stays trustworthy), decoder exact-match, reward/termination accuracy —
   `metrics/world_model.py`.
-- **Agent (the score, R1/R2):** **RHAE**, success rate, **actions-to-first-success** (sample
-  efficiency), and the **generalization gap** — `metrics/agent.py`.
-- **Engineering (R6):** params/FLOPs, peak memory, **latency-per-action** (the compute↔action trade)
-  — `metrics/engineering.py`.
+- **Agent (the score, R1/R2):** the **official SDK score** over the real public games
+  (`metrics/official_score.py`, `scripts/eval_real.py`); plus success rate, **actions-to-first-success**,
+  and the synthetic **generalization gap** as proxies — `metrics/agent.py`.
+- **Representation usefulness (R2):** the **linear-probe + kNN** game-id probe on real frames —
+  `scripts/probe_representation.py` (`metrics/representation.py`).
+- **Engineering (R6):** params, peak memory, **latency-per-action** (the compute↔action trade; CEM
+  ~16.7 s/act vs AC ~9 ms/act) — `metrics/engineering.py`.
 
 ---
 
@@ -325,8 +361,13 @@ Every phase has a measurable gate ([PLAN §5](../PLAN.md)); each maps to an RHAE
   (re-encoding every k steps), and short horizons — and measured by the rollout-error-vs-horizon curve.
 - **P100 has no flash-attention**, so world-model attention is memory-heavy; the config trades token
   count / batch to fit. Larger encoders need a bigger GPU.
-- **Sim-to-real-game gap:** the synthetic generator approximates ARC-AGI-3 mechanics; TTA + diverse
-  generation are the bridges, but the true hidden games may exercise mechanics we under-sample.
+- **Hidden-game gap:** we now train and evaluate on the **real public games** (offline SDK), so the
+  gap to the *public* set is directly measured, not assumed. The residual risk is the **private 110
+  hidden games**, which we never see — per-game TTA, diverse procedural generation, and real-public
+  training are the bridges, but the hidden set may exercise mechanics we under-sample.
+- **Model not yet competent:** as of iteration-03 the trained model scores **below the random floor**
+  (0.089 vs 0.351); a full GPU training run is what's expected to clear it. The *pipeline* is real and
+  submittable; the *weights* need scale.
 
 ---
 
@@ -335,15 +376,16 @@ Every phase has a measurable gate ([PLAN §5](../PLAN.md)); each maps to an RHAE
 | Layer | Module(s) |
 |---|---|
 | Config | `src/arcjepa/config.py` |
-| Environment | `env/types.py`, `env/arc_env.py` (SDK adapter + mock), `env/synthetic.py` (generator), `env/replay_buffer.py` |
+| Environment | `env/types.py`, `env/arc_env.py` (**real `arc_agi`/`arcengine` binding** + test-only mock), `env/synthetic.py` (generator), `env/replay_buffer.py` (compact + `save/load`) |
 | Model | `models/{grid_tokenizer,encoder,predictor,heads,decoder,world_model,transformer}.py` |
-| Training | `training/{jepa_pretrain,world_model_train,masking,ema,losses}.py` |
-| Planning/Control | `planning/{cem_mpc,mcts,actor_critic,intrinsic}.py` |
-| Agents | `agents/{base_agent,random_agent,frame_change_agent,jepa_agent}.py` |
+| Training | `training/{jepa_pretrain,world_model_train,masking,ema,losses,schedule}.py` |
+| Planning/Control | `planning/{cem_mpc,mcts,actor_critic,intrinsic}.py` (two-hot critic, action masking, coord refine) |
+| Agents | `agents/{base_agent,random_agent,frame_change_agent,jepa_agent}.py` (`base_agent.run_game`) |
 | Adaptation | `adaptation/ttt.py` |
-| Metrics | `metrics/{representation,world_model,agent,engineering}.py` |
-| Evaluation | `evaluation.py` |
-| Orchestration | `scripts/train_all.py`, `scripts/kaggle_launch.py`, `scripts/kaggle_monitor.py`, `notebooks/kaggle_submission.py` |
+| Metrics | `metrics/{representation,world_model,agent,engineering,official_score}.py` |
+| Submission | `arcjepa/submission/policy.py` (`JepaArcPolicy`), `notebooks/my_agent.py` (`MyAgent`) |
+| Evaluation | `evaluation.py`, `scripts/eval_real.py` (real official score), `scripts/probe_representation.py` |
+| Data / Orchestration | `scripts/{collect_trajectories,train_all,kaggle_launch,kaggle_monitor}.py`, `notebooks/kaggle_submission.py` |
 
 ---
 
